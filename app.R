@@ -13,7 +13,7 @@ library(tibble)
 library(jsonlite)
 
 # validate/need namespace fix: jsonlite also has validate(), so use shiny::validate()/shiny::need().
-
+ 
 library(tidytext)
 library(igraph)
 # ---- App directory + optional real FLCA-SIL-MA module ----
@@ -85,6 +85,19 @@ source_optional_app <- function(filename) {
 .real_ssplot_loaded <- source_optional_app("renderSSplot.R") && exists("render_real_ssplot", mode = "function")
 .kano_helper_loaded <- source_optional_app("kano.R")
 .sankey_helper_loaded <- source_optional_app("sankey.R")
+# Keep the article-bundle functions in this app's evaluation environment. Shiny
+# may source app.R into a private environment, and the bundle builder calls
+# helpers defined later in this file (for example compute_silhouette_table).
+article_bundle_lda_path <- file.path(APP_DIR, "article_bundle_lda.R")
+.article_bundle_lda_loaded <- if (file.exists(article_bundle_lda_path)) {
+  tryCatch({
+    source(article_bundle_lda_path, local = TRUE, encoding = "UTF-8")
+    exists("build_article_bundle_analysis_app", mode = "function", inherits = FALSE)
+  }, error = function(e) {
+    warning("[app.R] failed to source article_bundle_lda.R: ", conditionMessage(e))
+    FALSE
+  })
+} else FALSE
 
 # Manual author keywords are entered by users when keywords are difficult to extract
 # from the document. They are normalized and forced into Step 3 together with
@@ -391,77 +404,18 @@ build_chinese_semantic_prompt_app <- function(doc_text,
   if (!is.finite(top_n) || top_n < 5L) top_n <- 20L
 
   manual_kw <- paste(unique(manual_keywords[nzchar(manual_keywords)]), collapse = "; ")
-  admin_terms <- paste(zh_admin_blacklist_app, collapse = "、")
-
-  # Build the JSON example programmatically so app.R does not contain an
-  # unescaped raw JSON block. This prevents parse errors such as:
-  #   unexpected symbol: "nodes"
-  json_example <- jsonlite::toJSON(
-    list(
-      nodes = list(
-        list(name = "醫院評鑑", value = 10),
-        list(name = "醫療永續", value = 9)
-      ),
-      edges = list(
-        list(term1 = "醫院評鑑", term2 = "醫療永續", WCD = 3)
-      ),
-      forced_keywords = list("手動關鍵字1", "手動關鍵字2"),
-      excluded_admin_terms = list("公告", "請查照"),
-      renamed_terms = list(
-        list(original = "實施辦法改版通知", canonical = "評鑑制度改版")
-      )
-    ),
-    auto_unbox = TRUE,
-    pretty = TRUE
-  )
 
   paste(
-    "你是一位中文醫務管理、醫療品質、醫院評鑑、醫療政策與學術文本分析專家。",
-    "",
-    "請閱讀以下中文文件，只使用標題、摘要、本文或主要內容。",
-    "不要使用參考文獻、附錄、致謝、表格說明、圖說、頁首頁尾或網站選單文字。",
-    "",
-    "任務：",
-    "請產生兩個 dataframe：nodes 與 edges。",
-    "",
-    "Dataframe 1: nodes",
-    "欄位必須完全是：",
-    "name, value",
-    "",
-    "Dataframe 2: edges",
-    "欄位必須完全是：",
-    "term1, term2, WCD",
-    "",
-    "nodes 規則：",
-    paste0("1. 請抽取 Top ", top_n, " 個中文語義詞。"),
-    "2. name 必須是語義概念詞，不要只是高頻行政用語。",
-    "3. value 是該語義詞在文件中的出現頻率、重要性或語義顯著性分數，請用正數。",
-    "4. 優先使用醫務管理、醫院評鑑、醫療品質、醫療永續、病人安全、病人為中心、課程訓練、制度改版、醫院管理、品質改善等有意義概念。",
-    "5. 請進行語義重命名，例如：",
-    "   - 課程公告醫療永續 可整理為 醫療永續課程",
-    "   - 實施辦法改版通知 可整理為 評鑑制度改版",
-    "   - 病人為焦點 可整理為 病人中心照護",
-    "   - 醫院評鑑中心思維 可整理為 評鑑中心思維",
-    "6. 不要輸出以下行政或低語義詞，除非它們是手動指定關鍵字：",
-    paste0("   ", admin_terms),
-    "7. 不要輸出含有標點符號的詞，例如中文引號、句號、分號、冒號。",
-    paste0("8. 若文件中可用詞不足 ", top_n, " 個，請用語義相關且文件可支持的概念詞補足，不要只停在少數幾個。"),
-    paste0("9. 手動輸入關鍵字必須強制納入 nodes：", ifelse(nzchar(manual_kw), manual_kw, "無")),
-    "",
-    "edges 規則：",
-    "1. 只使用 nodes$name 中的詞建立邊。",
-    "2. 若兩個語義詞在同一段、同一句或同一短文字單位中共同出現，建立關聯。",
-    "3. WCD 是共現次數或語義關聯強度，必須為正數。",
-    "4. 不要 self-link。",
-    "5. term1-term2 不要重複反向邊。",
-    "6. 至少提供可支援網路圖的邊；若文字較短，請依語義關聯補足合理邊。",
-    "",
-    "輸出要求：",
-    "只輸出 JSON，不要解釋文字。",
-    "JSON 格式必須如下：",
-    json_example,
-    "",
-    "以下是文件全文：",
+    "你是學術文件的中文短語擷取器。只根據下列文件文字選詞，不使用領域常識補詞。",
+    "文件已由程式限制在標題、摘要、關鍵字與本文；不要輸出作者資訊、參考文獻、圖表說明或頁首頁尾。",
+    paste0("從文件中選出最多 ", top_n, " 個有意義的短語；不足時只回傳實際找到的數量。"),
+    "每個 nodes.name 必須逐字連續出現在文件中。不得改寫、翻譯、擴寫、合併不相鄰文字或推測未出現的概念。",
+    "排除泛稱、行政用語及不完整片段；不要因主題或範例而加入文件沒有的詞。",
+    "nodes.value 一律填 1；程式會用文件原文重新計算出現次數。",
+    "edges 一律回傳空陣列；程式會按文件單位重新計算共現。",
+    paste0("手動指定的關鍵字如有，請列入 nodes：", ifelse(nzchar(manual_kw), manual_kw, "無")),
+    "只回傳合法 JSON 物件，包含 nodes 與 edges 兩個鍵。nodes 是含 name、value 的物件陣列；edges 是空陣列。",
+    "以下是文件文字：",
     doc_text,
     sep = "\n"
   )
@@ -590,6 +544,78 @@ parse_chinese_nodes_edges_json_app <- function(content, top_n = 20L) {
   )
 }
 
+ground_chinese_api_nodes_edges_app <- function(api_obj, docs_tbl, manual_keywords = character(0)) {
+  compact <- function(x) gsub("[[:space:]]+", "", as.character(x), perl = TRUE)
+  units <- compact(docs_tbl$text %||% character(0))
+  units <- units[!is.na(units) & nzchar(units)]
+  if (!length(units)) stop("No manuscript text is available to verify API terms.", call. = FALSE)
+  forced <- unique(compact(manual_keywords))
+  forced <- forced[!is.na(forced) & nzchar(forced)]
+  nodes <- api_obj$nodes
+  terms <- compact(nodes$name)
+  supported <- vapply(terms, function(term)
+    !is.na(term) && nzchar(term) &&
+      (any(grepl(term, units, fixed = TRUE)) || term %in% forced), logical(1))
+  dropped <- as.character(nodes$name[!supported])
+  nodes <- nodes[supported, , drop = FALSE]
+  nodes$name <- terms[supported]
+  nodes <- nodes[!duplicated(nodes$name), , drop = FALSE]
+  if (!nrow(nodes)) stop("OpenAI returned no terms that occur in the manuscript.", call. = FALSE)
+
+  occurrence_count <- function(text, term) {
+    hits <- gregexpr(term, text, fixed = TRUE)[[1]]
+    if (length(hits) == 1L && hits[[1]] < 0L) 0L else length(hits)
+  }
+  nodes$value <- vapply(nodes$name, function(term)
+    sum(vapply(units, occurrence_count, integer(1), term = term)), integer(1))
+  # Explicitly forced manual keywords may be absent from the document.
+  nodes$value[nodes$value == 0L] <- 1L
+
+  edges <- data.frame(term1 = character(), term2 = character(), WCD = integer())
+  if (nrow(nodes) >= 2L) {
+    pairs <- utils::combn(nodes$name, 2L)
+    weights <- vapply(seq_len(ncol(pairs)), function(i)
+      sum(grepl(pairs[1L, i], units, fixed = TRUE) &
+            grepl(pairs[2L, i], units, fixed = TRUE)), integer(1))
+    keep <- weights > 0L
+    if (any(keep)) edges <- data.frame(term1 = pairs[1L, keep],
+                                       term2 = pairs[2L, keep], WCD = weights[keep])
+  }
+  api_obj$nodes <- nodes
+  api_obj$edges <- edges
+  attr(api_obj, "unsupported_terms_removed") <- dropped
+  api_obj
+}
+
+openai_api_error_message_app <- function(resp) {
+  status <- httr2::resp_status(resp)
+  body <- tryCatch(httr2::resp_body_json(resp, simplifyVector = FALSE),
+                   error = function(e) list())
+  err <- body$error %||% list()
+  code <- as.character(err$code %||% "")
+  type <- as.character(err$type %||% "")
+  detail <- as.character(err$message %||% "")
+  clean <- function(x) trimws(gsub("\033\\[[0-9;]*m", "", x, perl = TRUE))
+  code <- clean(code); type <- clean(type); detail <- clean(detail)
+  if (status == 429L) {
+    quota_codes <- c("insufficient_quota", "credit_balance_exhausted",
+                     "organization_usage_limit_exceeded", "organization_spend_limit_exceeded",
+                     "project_spend_limit_exceeded", "api_key_spend_limit_exceeded")
+    advice <- if (code %in% quota_codes || type %in% quota_codes ||
+                  grepl("quota|credit.balance|billing|spend.limit", detail, ignore.case = TRUE))
+      "Check API Platform credits, billing, and organization/project/key spending limits. Retrying will not resolve a quota limit."
+    else if (grepl("rate.limit|requests.per|tokens.per", paste(code, type, detail), ignore.case = TRUE))
+      "This appears to be a temporary request or token rate limit. Wait for the limit to reset before retrying."
+    else
+      "Check the API error code, API Platform credits, and rate limits before retrying."
+    return(paste0("OpenAI API HTTP 429", if (nzchar(code)) paste0(" [", code, "]") else "",
+                  if (nzchar(detail)) paste0(": ", detail) else ".", " ", advice))
+  }
+  paste0("OpenAI API HTTP ", status,
+         if (nzchar(code)) paste0(" [", code, "]") else "",
+         if (nzchar(detail)) paste0(": ", detail) else ".")
+}
+
 openai_extract_chinese_nodes_edges_app <- function(docs_tbl,
                                                    top_n = 20L,
                                                    manual_keywords = character(0),
@@ -626,12 +652,16 @@ openai_extract_chinese_nodes_edges_app <- function(docs_tbl,
         list(role = "user", content = prompt)
       )
     )) |>
-    httr2::req_timeout(120)
+    httr2::req_timeout(120) |>
+    httr2::req_error(is_error = function(resp) FALSE)
 
   resp <- httr2::req_perform(req)
+  if (httr2::resp_status(resp) >= 400L)
+    stop(openai_api_error_message_app(resp), call. = FALSE)
   body <- httr2::resp_body_json(resp, simplifyVector = FALSE)
   content <- body$choices[[1]]$message$content %||% ""
-  parse_chinese_nodes_edges_json_app(content, top_n = top_n)
+  parsed <- parse_chinese_nodes_edges_json_app(content, top_n = top_n)
+  ground_chinese_api_nodes_edges_app(parsed, docs_tbl, manual_keywords = manual_keywords)
 }
 
 build_analysis_from_nodes_edges_direct_app <- function(nodes_df,
@@ -1687,11 +1717,8 @@ make_chinese_analysis_directsafe_app <- function(docs_tbl,
       if (exists("console_log_step_app", mode = "function")) console_log_step_app("ZH-v12 final-node rescue after all strict filters removed nodes", nodes_df)
     }
   }
-  if (!nrow(nodes_df)) {
-    nodes_df <- data.frame(name = paste0("中文詞", seq_len(top_n)), value = rev(seq_len(top_n)), value2 = rev(seq_len(top_n)), stringsAsFactors = FALSE)
-    unit_terms <- c(unit_terms, list(nodes_df$name))
-    if (exists("console_log_step_app", mode = "function")) console_log_step_app("ZH-v12 emergency editable placeholder nodes", nodes_df)
-  }
+  if (!nrow(nodes_df))
+    stop("No usable Chinese phrases remained after extraction and filtering. Check the PDF text encoding or use an OCR-processed PDF.", call. = FALSE)
 
   # Co-occurrence from units.
   pair_keys <- character(0)
@@ -1800,7 +1827,8 @@ make_chinese_analysis_directsafe_app <- function(docs_tbl,
       value2 = value
     )
 
-  if (!nrow(nodes_df)) stop("Chinese direct-safe final cleanup removed all nodes.", call. = FALSE)
+  if (!nrow(nodes_df))
+    stop("No usable Chinese phrases remained after final cleanup. Check the PDF text encoding or use an OCR-processed PDF.", call. = FALSE)
 
   # Reassign stable clusters and leaders after final subset merge.
   k_final <- min(3L, max(1L, nrow(nodes_df)))
@@ -2511,9 +2539,11 @@ is_table_like_line_app <- function(line) {
   # Page header/footer or citation metadata often behaves like a table row.
   if (grepl("^(doi|DOI|http|https|To cite this Article|引用本篇|頁數|出版日期|Publication Date|Page)\\b", z, perl = TRUE)) return(TRUE)
 
-  # In Chinese mode, English-only metadata lines are not useful for Chinese phrase extraction.
+  # Discard English metadata headings without removing ordinary article prose
+  # that contains words such as "information", "link", or "this".
   if (!grepl("\\p{Han}", z, perl = TRUE) &&
-      grepl("(Article|Author|Page|Date|Publication|Quarterly|Chinese Physical Education|information|link|more|this)", z, ignore.case = TRUE, perl = TRUE)) return(TRUE)
+      grepl("^(Article (information|history)|Authors?\\s*[:：]|Pages?\\s*[:：]|Date\\s*[:：]|Publication (Date|Information)\\s*[:：]|Quarterly\\b|Chinese Physical Education\\b|(information|links?|more)\\s*[:：])",
+            z, ignore.case = TRUE, perl = TRUE)) return(TRUE)
 
   FALSE
 }
@@ -2543,15 +2573,73 @@ strip_table_content_from_docs_app <- function(docs_tbl) {
 }
 
 
-safe_read_upload <- function(path, name) {
+.csv_encoding_app <- function(path) {
+  size <- suppressWarnings(as.numeric(file.info(path)$size))
+  if (!is.finite(size) || size <= 0) return("UTF-8")
+  bytes <- readBin(path, what = "raw", n = as.integer(min(size, 1000000)))
+  if (!length(bytes)) return("UTF-8")
+  sample <- rawToChar(bytes)
+  decodes <- function(enc) tryCatch(iconv(sample, from = enc, to = "UTF-8", sub = NA_character_),
+                                    error = function(e) NA_character_)
+  if (!is.na(decodes("UTF-8"))) return("UTF-8")
+  # A CP950/Big5 file with many Han characters is common in exported Chinese
+  # keyword tables. Prefer that explicit decoding over a Western fallback.
+  cp950 <- decodes("CP950")
+  if (!is.na(cp950)) {
+    han <- gregexpr("\\p{Han}", cp950, perl = TRUE)[[1L]]
+    if (sum(han > 0L) >= 5L) return("CP950")
+  }
+  guessed <- tryCatch(readr::guess_encoding(path, n_max = 10000)$encoding,
+                      error = function(e) character())
+  for (enc in unique(c(guessed, "CP950", "BIG5", "GB18030", "Windows-1252"))) {
+    if (!is.na(decodes(enc))) return(enc)
+  }
+  "Windows-1252"
+}
+
+.valid_utf8_text_app <- function(x) {
+  iconv(as.character(x), from = "UTF-8", to = "UTF-8", sub = "")
+}
+
+.read_csv_upload_app <- function(path) {
+  encoding <- .csv_encoding_app(path)
+  if (identical(encoding, "UTF-8"))
+    return(readr::read_csv(path, show_col_types = FALSE))
+  size <- suppressWarnings(as.numeric(file.info(path)$size))
+  bytes <- readBin(path, what = "raw", n = as.integer(size))
+  converted <- iconv(rawToChar(bytes), from = encoding, to = "UTF-8", sub = "")
+  if (is.na(converted)) stop("CSV text could not be converted from ", encoding, " to UTF-8.")
+  converted_path <- tempfile(fileext = ".csv")
+  on.exit(unlink(converted_path), add = TRUE)
+  writeBin(charToRaw(enc2utf8(converted)), converted_path)
+  readr::read_csv(converted_path, show_col_types = FALSE)
+}
+
+.pdf_text_map_issue_app <- function(path, name) {
+  if (tolower(tools::file_ext(name %||% "")) != "pdf" || !file.exists(path))
+    return(NULL)
+  size <- file.info(path)$size
+  if (!is.finite(size) || size < 1 || size > .Machine$integer.max)
+    return(NULL)
+  bytes <- tryCatch(readBin(path, what = "raw", n = as.integer(size)),
+                    error = function(e) raw(0))
+  if (!length(bytes)) return(NULL)
+  type1_n <- length(grepRaw("/Type1", bytes, fixed = TRUE, all = TRUE))
+  unicode_n <- length(grepRaw("/ToUnicode", bytes, fixed = TRUE, all = TRUE))
+  if (type1_n >= 20L && unicode_n * 5L < type1_n)
+    return("PDF skipped: its fonts lack usable Unicode maps, so extracted phrases would be garbled. The app remains ready. Re-export searchable text or OCR the PDF's visible language, then upload it again.")
+  NULL
+}
+
+safe_read_upload <- function(path, name, max_excel_rows = Inf) {
   ext <- tolower(tools::file_ext(name %||% path))
 
   if (ext == "csv") {
-    return(readr::read_csv(path, show_col_types = FALSE))
+    return(.read_csv_upload_app(path))
   }
 
   if (ext %in% c("xlsx", "xls")) {
-    return(as.data.frame(readxl::read_excel(path)))
+    return(as.data.frame(readxl::read_excel(path, n_max = max_excel_rows)))
   }
 
   if (ext == "txt") {
@@ -2562,10 +2650,20 @@ safe_read_upload <- function(path, name) {
   }
 
   if (ext == "pdf") {
+    map_issue <- .pdf_text_map_issue_app(path, name)
+    if (!is.null(map_issue)) stop(map_issue)
     if (!requireNamespace("pdftools", quietly = TRUE)) {
       stop("Package 'pdftools' is required for PDF upload. Please install.packages('pdftools').")
     }
     pages <- pdftools::pdf_text(path)
+    # Broken PDF font maps can yield control codes and Chinese-looking noise.
+    # Reject that text before it becomes phrase nodes.
+    codepoints <- utf8ToInt(enc2utf8(paste(pages, collapse = "\n")))
+    bad_controls <- sum(codepoints < 32L &
+                          !codepoints %in% c(9L, 10L, 12L, 13L))
+    if (bad_controls > max(100L, length(codepoints) * .01) ||
+        any(grepl("\\(cid:[0-9]+\\)", pages, perl = TRUE)))
+      stop("PDF text has a damaged character map. Re-export it with searchable Unicode text or run OCR before phrase extraction.")
     # Keep PDF line breaks. Collapsing all whitespace into one line makes it
     # impossible to reliably capture author keyword blocks such as:
     # Keywords:
@@ -2604,7 +2702,7 @@ safe_read_upload <- function(path, name) {
   stop("Supported file types: .csv, .xlsx, .xls, .txt, .docx, .pdf")
 }
 
-safe_read_url_input <- function(url) {
+safe_read_url_input <- function(url, timeout_seconds = 60L) {
   url <- trimws(as.character(url %||% ""))
   if (!nzchar(url)) stop("URL is empty.")
   if (!grepl("^https?://", url, ignore.case = TRUE)) {
@@ -2624,7 +2722,7 @@ safe_read_url_input <- function(url) {
     tryCatch({
       req <- httr2::request(url) |>
         httr2::req_user_agent("Mozilla/5.0 App4SemanticPhrases URL reader") |>
-        httr2::req_timeout(60)
+        httr2::req_timeout(timeout_seconds)
       resp <- httr2::req_perform(req)
       writeBin(httr2::resp_body_raw(resp), tmp)
       download_ok <- TRUE
@@ -2635,6 +2733,9 @@ safe_read_url_input <- function(url) {
 
   if (!download_ok) {
     tryCatch({
+      old_timeout <- getOption("timeout")
+      on.exit(options(timeout = old_timeout), add = TRUE)
+      options(timeout = timeout_seconds)
       method <- if (capabilities("libcurl")) "libcurl" else "auto"
       utils::download.file(url, tmp, mode = "wb", quiet = TRUE, method = method)
       download_ok <- TRUE
@@ -2652,14 +2753,14 @@ safe_read_url_input <- function(url) {
   }
 
   html_txt <- paste(readLines(tmp, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
-  if (!nzchar(trimws(html_txt))) stop("No readable HTML text was downloaded from the URL.")
 
   # Important for ESSPE: return many article text units, not one whole webpage row.
   # A one-row URL corpus can make ESSPE and phrase co-occurrence unstable.
   txt <- character(0)
 
   if (requireNamespace("xml2", quietly = TRUE)) {
-    doc <- tryCatch(xml2::read_html(html_txt), error = function(e) NULL)
+    # Parse the downloaded bytes so xml2 can honor the page's declared charset.
+    doc <- tryCatch(xml2::read_html(tmp), error = function(e) NULL)
     if (!is.null(doc)) {
       junk <- xml2::xml_find_all(
         doc,
@@ -2686,6 +2787,7 @@ safe_read_url_input <- function(url) {
   }
 
   if (!length(txt)) {
+    if (!nzchar(trimws(html_txt))) stop("No readable HTML text was downloaded from the URL.")
     body <- html_txt
     body <- gsub("(?is)<script.*?</script>", " ", body, perl = TRUE)
     body <- gsub("(?is)<style.*?</style>", " ", body, perl = TRUE)
@@ -2753,6 +2855,150 @@ safe_read_url_input <- function(url) {
   )
 }
 
+safe_read_hospital_url_input_app <- function(url, timeout_seconds = 30L,
+                                             prefer_chinese = TRUE,
+                                             crawl_depth = 1L) {
+  primary <- tryCatch(safe_read_url_input(url, timeout_seconds = timeout_seconds),
+                      error = function(e) e)
+  if (is.data.frame(primary) && nrow(primary)) {
+    text <- paste(primary$text, collapse = " ")
+    han <- sum(grepl("[\\p{Han}]", strsplit(text, "", fixed = TRUE)[[1L]], perl = TRUE))
+    if (!isTRUE(prefer_chinese) || (han >= 500L && nrow(primary) >= 8L &&
+        !grepl("(?:^|[.])mmh[.]org[.]tw|hlm[.]tzuchi[.]com[.]tw",
+               url, perl = TRUE)))
+      return(primary)
+    # Some sites serve UTF-8 bytes that the HTML parser interprets as Latin-1.
+    if (han == 0L) {
+      repaired <- iconv(primary$text, from = "UTF-8", to = "latin1", sub = NA)
+      Encoding(repaired) <- "UTF-8"
+      valid <- !is.na(repaired)
+      valid[valid] <- validUTF8(repaired[valid])
+      repaired_han <- nchar(gsub("[^\\p{Han}]", "", paste(repaired[valid], collapse = " "), perl = TRUE))
+      if (repaired_han >= 80L) {
+        primary <- primary[valid, , drop = FALSE]
+        primary$text <- repaired[valid]
+        primary$doc_id <- seq_len(nrow(primary))
+        return(primary)
+      }
+    }
+  }
+  if (!requireNamespace("httr2", quietly = TRUE) ||
+      !requireNamespace("xml2", quietly = TRUE)) {
+    if (inherits(primary, "error")) stop(conditionMessage(primary))
+    stop("Website text requires the httr2 and xml2 packages.")
+  }
+  current_url <- url
+  doc <- NULL
+  for (hop in seq_len(3L)) {
+    response <- tryCatch({
+      req <- httr2::request(current_url) |>
+        httr2::req_user_agent(paste(
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+          "AppleWebKit/537.36 (KHTML, like Gecko)",
+          "Chrome/131.0.0.0 Safari/537.36")) |>
+        httr2::req_headers(
+          Accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          `Accept-Language` = "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7") |>
+        httr2::req_timeout(timeout_seconds)
+      httr2::req_perform(req)
+    }, error = function(e) e)
+    if (inherits(response, "error")) {
+      if (is.data.frame(primary) && nrow(primary)) return(primary)
+      stop("Could not read hospital website: ", conditionMessage(response))
+    }
+    doc <- tryCatch(xml2::read_html(httr2::resp_body_raw(response)),
+                    error = function(e) NULL)
+    if (is.null(doc)) break
+    refresh <- xml2::xml_find_first(doc,
+      ".//meta[translate(@http-equiv,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='refresh']")
+    refresh_value <- xml2::xml_attr(refresh, "content")
+    next_url <- if (!is.na(refresh_value) &&
+                    grepl("url[[:space:]]*=", refresh_value, ignore.case = TRUE))
+      trimws(sub("^.*url[[:space:]]*=[[:space:]]*", "", refresh_value,
+                 ignore.case = TRUE)) else ""
+    if (!nzchar(next_url) && length(httr2::resp_body_raw(response)) < 3000L) {
+      scripts <- paste(xml2::xml_text(xml2::xml_find_all(doc, ".//script")), collapse = " ")
+      redirect <- regmatches(scripts, regexec(
+        "(?:window[.]location|location[.]href)[[:space:]]*=[[:space:]]*['\"]([^'\"]+)['\"]",
+        scripts, perl = TRUE))[[1L]]
+      if (length(redirect) >= 2L) next_url <- redirect[2L]
+    }
+    if (!nzchar(next_url)) break
+    next_url <- gsub("^[\"']|[\"']$", "", next_url)
+    next_url <- xml2::url_absolute(next_url, current_url)
+    if (startsWith(url, "https://") && startsWith(next_url, "http://"))
+      next_url <- sub("^http://", "https://", next_url)
+    if (identical(next_url, current_url)) break
+    current_url <- next_url
+  }
+  if (is.null(doc)) {
+    if (is.data.frame(primary) && nrow(primary)) return(primary)
+    stop("Hospital website returned no readable HTML.")
+  }
+  description <- xml2::xml_attr(xml2::xml_find_first(doc,
+    ".//meta[translate(@name,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='description']"),
+    "content")
+  description <- description[!is.na(description)]
+  junk <- xml2::xml_find_all(doc,
+    ".//script|.//style|.//noscript|.//svg|.//footer|.//button")
+  if (length(junk)) xml2::xml_remove(junk)
+  nodes <- xml2::xml_find_all(doc, ".//title|.//h1|.//h2|.//h3|.//p|.//li|.//a")
+  text <- c(description, xml2::xml_text(nodes, trim = TRUE))
+  text <- trimws(gsub("[[:space:]]+", " ", text, perl = TRUE))
+  text <- unique(text[!is.na(text) & nchar(text) >= 12L])
+  if (!length(text) || nchar(paste(text, collapse = " ")) < 80L) {
+    body <- xml2::xml_find_first(doc, ".//body")
+    body_text <- xml2::xml_text(body, trim = TRUE)
+    body_text <- trimws(gsub("[[:space:]]+", " ", body_text, perl = TRUE))
+    if (nchar(body_text) > nchar(paste(text, collapse = " ")))
+      text <- body_text
+  }
+  text <- head(text[nzchar(text)], 120L)
+  if (!length(text) || nchar(paste(text, collapse = " ")) < 80L) {
+    if (is.data.frame(primary) && nrow(primary)) return(primary)
+    stop("Hospital website exposes too little readable text for phrase extraction.")
+  }
+  if (isTRUE(prefer_chinese) &&
+      !grepl("\\p{Han}", paste(text, collapse = " "), perl = TRUE)) {
+    repaired <- iconv(text, from = "UTF-8", to = "latin1", sub = NA)
+    Encoding(repaired) <- "UTF-8"
+    valid <- !is.na(repaired)
+    valid[valid] <- validUTF8(repaired[valid])
+    repaired_han <- nchar(gsub("[^\\p{Han}]", "", paste(repaired[valid], collapse = " "), perl = TRUE))
+    if (repaired_han >= 80L) text <- repaired[valid]
+  }
+  source_urls <- rep(current_url, length(text))
+  host <- sub("^https?://([^/]+).*$", "\\1", current_url, ignore.case = TRUE)
+  if (isTRUE(prefer_chinese) && crawl_depth > 0L &&
+      (identical(host, "www.mmh.org.tw") || identical(host, "hlm.tzuchi.com.tw"))) {
+    anchors <- xml2::xml_find_all(doc, ".//a[@href]")
+    labels <- trimws(gsub("[[:space:]]+", " ",
+                           xml2::xml_text(anchors, trim = TRUE), perl = TRUE))
+    hrefs <- xml2::url_absolute(xml2::xml_attr(anchors, "href"), current_url)
+    preferred <- grepl("院區簡介|關於花蓮慈濟醫院|衛教資訊|^衛教$",
+                       labels, perl = TRUE)
+    preferred <- preferred & !is.na(hrefs) &
+      startsWith(hrefs, paste0("https://", host, "/")) &
+      !grepl("[#]", hrefs)
+    child_urls <- unique(hrefs[preferred])
+    child_urls <- head(child_urls[child_urls != current_url], 2L)
+    for (child_url in child_urls) {
+      child <- tryCatch(safe_read_hospital_url_input_app(
+        child_url, timeout_seconds = min(timeout_seconds, 15L),
+        prefer_chinese = TRUE, crawl_depth = 0L), error = function(e) NULL)
+      if (!is.data.frame(child) || !nrow(child)) next
+      child_text <- head(as.character(child$text), 40L)
+      child_han <- nchar(gsub("[^\\p{Han}]", "",
+                              paste(child_text, collapse = " "), perl = TRUE))
+      if (child_han < 80L) next
+      text <- c(text, child_text)
+      source_urls <- c(source_urls, rep(child_url, length(child_text)))
+    }
+  }
+  data.frame(doc_id = seq_along(text), text = text,
+             source_url = source_urls, stringsAsFactors = FALSE)
+}
+
 
 safe_read_pasted_text_input <- function(x) {
   x <- as.character(x %||% "")
@@ -2774,28 +3020,24 @@ safe_read_pasted_text_input <- function(x) {
     perl = TRUE
   )
 
-  # Prefer paragraph units first.
-  paras <- unlist(strsplit(x, "\n{2,}", perl = TRUE), use.names = FALSE)
-  paras <- gsub("[\r\n]+", " ", paras, perl = TRUE)
-  paras <- gsub("[[:space:]]+", " ", paras, perl = TRUE)
-  paras <- trimws(paras)
-  paras <- paras[nchar(paras) >= 40]
+  # A Word paste may use blank lines, single line breaks, or one continuous
+  # block. Preserve every nonempty line; short Chinese paragraphs carry terms.
+  units <- unlist(strsplit(x, "\n+", perl = TRUE), use.names = FALSE)
+  units <- trimws(gsub("[[:space:]]+", " ", units, perl = TRUE))
+  units <- units[nzchar(units)]
 
-  # If only a few paragraphs are available, split into sentence-level units.
-  units <- paras
-  if (length(units) < 5L) {
-    units <- unlist(strsplit(x, "(?<=[.!?。！？])\\s+", perl = TRUE), use.names = FALSE)
-    units <- gsub("[[:space:]]+", " ", units, perl = TRUE)
-    units <- trimws(units)
-    units <- units[nchar(units) >= 40]
-  }
-
-  # Last-resort chunking keeps ESSPE usable instead of creating one giant row.
+  # For a continuous block, split at sentence boundaries before chunking.
+  # Fixed-width chunks can contain a URL or table fragment that causes the
+  # whole chunk, including otherwise valid manuscript text, to be discarded.
   if (length(units) < 2L) {
     one <- gsub("[[:space:]]+", " ", x, perl = TRUE)
-    starts <- seq(1L, nchar(one), by = 900L)
-    units <- substring(one, starts, pmin(starts + 899L, nchar(one)))
-    units <- trimws(units[nchar(units) >= 80])
+    units <- unlist(strsplit(one, "(?<=[.!?。！？；;])\\s*", perl = TRUE), use.names = FALSE)
+    units <- trimws(units[nzchar(units)])
+    if (length(units) < 2L) {
+      starts <- seq(1L, nchar(one), by = 900L)
+      units <- trimws(substring(one, starts, pmin(starts + 899L, nchar(one))))
+      units <- units[nzchar(units)]
+    }
   }
 
   if (length(units) < 2L) {
@@ -2809,6 +3051,245 @@ safe_read_pasted_text_input <- function(x) {
     stringsAsFactors = FALSE
   )
   strip_table_content_from_docs_app(out)
+}
+
+parse_ama_references_coword_app <- function(x, top_n = 20L) {
+  x <- gsub("\r\n?", "\n", paste(as.character(x %||% ""), collapse = "\n"), perl = TRUE)
+  lines <- trimws(strsplit(x, "\n", fixed = TRUE)[[1]])
+  heading <- which(grepl("^(references|bibliography|參考文獻|参考文献)[[:space:]:：]*$",
+                         lines, ignore.case = TRUE, perl = TRUE))
+  if (length(heading)) lines <- if (heading[1] < length(lines))
+    lines[seq.int(heading[1] + 1L, length(lines))] else character(0)
+  lines <- lines[nzchar(lines)]
+  if (!length(lines)) stop("No references found in pasted text.", call. = FALSE)
+  pubmed_summary <- any(grepl("^1:[[:space:]]+", lines, perl = TRUE))
+  numbered <- grepl("^(?:\\[[0-9]{1,4}\\]|[0-9]{1,4}[.):])[[:space:]]+", lines, perl = TRUE)
+  if (pubmed_summary) {
+    candidates <- which(grepl("^[0-9]{1,4}:[[:space:]]+", lines, perl = TRUE))
+    starts <- integer(0)
+    expected <- 1L
+    for (j in candidates) {
+      number <- suppressWarnings(as.integer(sub(":.*$", "", lines[[j]])))
+      if (is.finite(number) && number == expected) {
+        starts <- c(starts, j)
+        expected <- expected + 1L
+      }
+    }
+    numbered <- seq_along(lines) %in% starts
+  }
+  if (any(numbered)) {
+    starts <- which(numbered)
+    refs <- vapply(seq_along(starts), function(i) {
+      stop_at <- if (i < length(starts)) starts[i + 1L] - 1L else length(lines)
+      paste(lines[starts[i]:stop_at], collapse = " ")
+    }, character(1))
+  } else refs <- lines
+  refs <- trimws(gsub("^[[:space:]]*(?:\\[[0-9]{1,4}\\]|[0-9]{1,4}[.):])[[:space:]]+", "", refs, perl = TRUE))
+  parsed <- lapply(seq_along(refs), function(i) {
+    ref <- refs[i]
+    if (pubmed_summary) {
+      # PubMed Summary download: "authors. title. journal. year;volume..."
+      # The year/volume delimiter identifies the journal even when the title
+      # contains another year or an abbreviation such as "U.S.".
+      author_end <- regexpr("\\.[[:space:]]+", ref, perl = TRUE)[1L]
+      date_hit <- regexpr("\\b(?:19|20)[0-9]{2}(?:[[:space:]]+[A-Z][a-z]{2}(?:-[A-Z][a-z]{2})?)?(?:[[:space:]]+[0-9]{1,2})?;",
+                          ref, perl = TRUE)[1L]
+      if (author_end < 1L || date_hit <= author_end) return(NULL)
+      author_text <- trimws(substr(ref, 1L, author_end - 1L))
+      before_date <- trimws(substr(ref, author_end + 2L, date_hit - 1L))
+      before_date <- trimws(sub("\\.[[:space:]]*$", "", before_date, perl = TRUE))
+      title_end <- gregexpr("[.?!][[:space:]]+", before_date, perl = TRUE)[[1L]]
+      title_end <- title_end[title_end > 0L]
+      if (!length(title_end)) return(NULL)
+      journal <- trimws(substr(before_date, tail(title_end, 1L) + 2L,
+                               nchar(before_date)))
+      journal <- trimws(gsub("[^\\p{L}\\p{M}()& -]+", " ", journal, perl = TRUE))
+      journal <- gsub("[[:space:]]+", " ", journal, perl = TRUE)
+      authors <- trimws(strsplit(author_text, ",", fixed = TRUE)[[1L]])
+      authors <- unique(authors[nzchar(authors) &
+                                !grepl("^et[[:space:]]*al$", authors, ignore.case = TRUE)])
+      if (!length(authors) || !nzchar(journal)) return(NULL)
+      return(data.frame(reference = i, author = authors, journal = journal,
+                        year = substr(ref, date_hit, date_hit + 3L),
+                        citation = ref, stringsAsFactors = FALSE))
+    }
+    dots <- gregexpr("\\.", ref, perl = TRUE)[[1]]
+    dots <- dots[dots > 0L]
+    if (length(dots) < 2L) return(NULL)
+    year_hit <- regexpr("(?:19|20)[0-9]{2}", substring(ref, dots[2] + 1L), perl = TRUE)
+    if (year_hit[1] < 0L) return(NULL)
+    year_pos <- dots[2] + year_hit[1]
+    author_text <- trimws(substring(ref, 1L, dots[1] - 1L))
+    journal <- substring(ref, dots[2] + 1L, year_pos - 1L)
+    # Proceedings and books can have another full stop before the year:
+    # "In: Proceedings ... . Association for ...; 2014". Use that final
+    # source/publisher clause when it is substantive; abbreviated journals
+    # such as "J. Am. Med. Inform. Assoc. 2021" still use the full span.
+    later_dots <- gregexpr("\\.", journal, perl = TRUE)[[1]]
+    later_dots <- later_dots[later_dots > 0L]
+    if (length(later_dots)) {
+      last_clause <- trimws(substring(journal, tail(later_dots, 1L) + 1L))
+      last_clause <- trimws(gsub("[^\\p{L}\\p{M} ]+", " ", last_clause, perl = TRUE))
+      if (nzchar(last_clause) &&
+          !grepl("^(published|epub|accessed|updated|doi)\\b", last_clause,
+                 ignore.case = TRUE, perl = TRUE)) journal <- last_clause
+    }
+    journal <- trimws(gsub("[^\\p{L}\\p{M} ]+", " ", journal, perl = TRUE))
+    journal <- gsub("[[:space:]]+", " ", journal, perl = TRUE)
+    authors <- trimws(unlist(strsplit(author_text, ",|[[:space:]]+(?:and|&)[[:space:]]+", perl = TRUE)))
+    authors <- unique(authors[nzchar(authors) & !grepl("^et[[:space:]]*al$", authors, ignore.case = TRUE)])
+    if (!length(authors) || !nzchar(journal)) return(NULL)
+    data.frame(reference = i, author = authors, journal = journal,
+               year = substring(ref, year_pos, year_pos + 3L),
+               citation = ref, stringsAsFactors = FALSE)
+  })
+  source_only_refs <- which(vapply(parsed, is.null, logical(1)))
+  parsed <- Filter(Negate(is.null), parsed)
+  pairs <- if (length(parsed)) do.call(rbind, parsed) else data.frame()
+  if (!nrow(pairs)) stop("No AMA references with authors, a journal, and a four-digit year could be parsed.", call. = FALSE)
+  pairs$term1 <- paste0("A: ", pairs$author)
+  pairs$term2 <- paste0("J: ", pairs$journal)
+  term_refs <- unique(rbind(
+    data.frame(reference = pairs$reference, name = pairs$term1),
+    data.frame(reference = pairs$reference, name = pairs$term2)
+  ))
+  # A journal can also appear as the source of a standalone guideline or web
+  # reference. Count that reference for the journal node, but do not invent an
+  # author–journal edge when no separate journal was parsed.
+  if (length(source_only_refs)) {
+    source_names <- trimws(sub("[.].*$", "", refs[source_only_refs], perl = TRUE))
+    journals <- unique(pairs$journal)
+    journal_match <- match(tolower(source_names), tolower(journals))
+    matched <- !is.na(journal_match)
+    if (any(matched)) term_refs <- unique(rbind(term_refs,
+      data.frame(reference = source_only_refs[matched],
+                 name = paste0("J: ", journals[journal_match[matched]]))))
+  }
+  reference_counts <- table(term_refs$name)
+  pair_counts <- table(c(pairs$term1, pairs$term2))
+  nodes <- data.frame(name = names(reference_counts),
+                      value = as.numeric(reference_counts),
+                      value2 = as.numeric(pair_counts[names(reference_counts)]),
+                      stringsAsFactors = FALSE)
+  nodes <- nodes[order(-nodes$value, nodes$name), , drop = FALSE]
+  top_n <- suppressWarnings(as.integer(top_n))
+  if (!is.finite(top_n) || top_n < 2L) top_n <- 20L
+  nodes <- head(nodes, top_n)
+  edges <- aggregate(rep(1L, nrow(pairs)),
+                     by = list(term1 = pairs$term1, term2 = pairs$term2), FUN = sum)
+  names(edges)[3] <- "WCD"
+  edges <- edges[edges$term1 %in% nodes$name & edges$term2 %in% nodes$name, , drop = FALSE]
+  list(nodes = nodes, edges = edges,
+       pairs = pairs[, c("reference", "author", "journal", "year", "citation")],
+       input_format = if (pubmed_summary) "PubMed Summary" else "AMA-like references",
+       parsed_references = length(unique(term_refs$reference)),
+       total_references = length(refs))
+}
+
+check_pasted_citation_sequence_app <- function(x) {
+  x <- gsub("\r\n?", "\n", paste(as.character(x %||% ""), collapse = "\n"), perl = TRUE)
+  lines <- strsplit(x, "\n", fixed = TRUE)[[1]]
+  heading <- which(grepl("^[[:space:]]*(references|bibliography|參考文獻|参考文献)[[:space:]:：]*$",
+                         lines, ignore.case = TRUE, perl = TRUE))
+  body <- if (length(heading)) paste(head(lines, heading[1] - 1L), collapse = "\n") else x
+  hits <- regmatches(body, gregexpr("\\[[[:space:]]*[0-9]+(?:[[:space:]]*[-–,][[:space:]]*[0-9]+)*[[:space:]]*\\]",
+                                   body, perl = TRUE))[[1]]
+  expand_hit <- function(hit) {
+    inside <- gsub("[\\[\\][:space:]]", "", hit, perl = TRUE)
+    parts <- strsplit(inside, ",", fixed = TRUE)[[1]]
+    unlist(lapply(parts, function(part) {
+      bounds <- strsplit(part, "[-–]", perl = TRUE)[[1]]
+      nums <- suppressWarnings(as.integer(bounds))
+      if (length(nums) == 2L && all(is.finite(nums)) && nums[2] >= nums[1] &&
+          nums[2] - nums[1] <= 1000L) seq.int(nums[1], nums[2]) else nums[1]
+    }), use.names = FALSE)
+  }
+  cited <- if (length(hits)) unlist(lapply(hits, expand_hit), use.names = FALSE) else integer(0)
+  cited <- cited[is.finite(cited)]
+  first_seen <- unique(cited)
+  issues <- character(0)
+  if (!length(cited)) issues <- c(issues, "No bracketed numeric citations such as [1] were found in the document body.")
+  if (length(cited) && !identical(first_seen, seq_len(length(first_seen)))) {
+    issues <- c(issues, paste0("First citation appearances are ", paste(first_seen, collapse = ", "),
+                               "; expected 1, 2, 3, ... without gaps."))
+  }
+  list(ok = !length(issues), issues = issues, citations = length(cited),
+       unique_citations = length(first_seen))
+}
+
+analyze_pasted_sentiment_app <- function(x) {
+  x <- gsub("\r\n?", "\n", paste(as.character(x %||% ""), collapse = "\n"), perl = TRUE)
+  if (!nzchar(trimws(x))) stop("Paste text to analyze sentiment.", call. = FALSE)
+
+  # A CSV with a text column may also contain id and reference labels. Otherwise
+  # each nonempty pasted line is one response, in its original order.
+  first_line <- strsplit(x, "\n", fixed = TRUE)[[1L]][1L]
+  csv_input <- grepl("(^|,)\\s*\"?(text|tweet)\"?\\s*(,|$)", first_line,
+                     ignore.case = TRUE, perl = TRUE)
+  if (csv_input) {
+    rows <- tryCatch(utils::read.csv(text = x, stringsAsFactors = FALSE,
+                                     check.names = FALSE), error = function(e) {
+      stop(paste("Could not read pasted CSV:", conditionMessage(e)), call. = FALSE)
+    })
+    names(rows) <- tolower(trimws(names(rows)))
+    if (!"text" %in% names(rows) && "tweet" %in% names(rows)) names(rows)[names(rows) == "tweet"] <- "text"
+    if (!"text" %in% names(rows)) stop("CSV needs a text column.", call. = FALSE)
+    if (!"id" %in% names(rows)) rows$id <- seq_len(nrow(rows))
+    if (!"reference" %in% names(rows)) rows$reference <- NA_character_
+    rows <- rows[, c("id", "reference", "text"), drop = FALSE]
+  } else {
+    lines <- trimws(strsplit(x, "\n", fixed = TRUE)[[1L]])
+    lines <- lines[nzchar(lines)]
+    rows <- data.frame(id = seq_along(lines), reference = NA_character_,
+                       text = lines, stringsAsFactors = FALSE)
+  }
+  if (!nrow(rows)) stop("No text rows were found.", call. = FALSE)
+  rows$text <- as.character(rows$text)
+  rows$reference <- as.character(rows$reference)
+  rows$reference[!is.na(rows$reference) & !nzchar(trimws(rows$reference))] <- NA_character_
+  rows$text[is.na(rows$text)] <- ""
+  if (any(!nzchar(trimws(rows$text)))) stop("Every sentiment row needs text.", call. = FALSE)
+  rows$.row <- seq_len(nrow(rows))
+
+  tokens <- rows |>
+    dplyr::mutate(text = stringr::str_replace_all(text, "&amp;", " and "),
+                  text = stringr::str_replace_all(text, "<br\\s*/?>", " "),
+                  text = stringr::str_remove_all(text, "@[[:alnum:]_]+")) |>
+    dplyr::select(.row, text) |>
+    tidytext::unnest_tokens(word, text)
+  bing <- tokens |>
+    dplyr::inner_join(tidytext::get_sentiments("bing"), by = "word") |>
+    dplyr::mutate(value = dplyr::if_else(sentiment == "positive", 1L, -1L)) |>
+    dplyr::group_by(.row) |>
+    dplyr::summarise(bing_score = sum(value), .groups = "drop")
+  afinn <- tokens |>
+    dplyr::inner_join(tidytext::get_sentiments("afinn"), by = "word") |>
+    dplyr::group_by(.row) |>
+    dplyr::summarise(afinn_score = sum(value), .groups = "drop")
+  nrc <- tokens |>
+    dplyr::inner_join(tidytext::get_sentiments("nrc"), by = "word") |>
+    dplyr::filter(sentiment %in% c("positive", "negative")) |>
+    dplyr::mutate(value = dplyr::if_else(sentiment == "positive", 1L, -1L)) |>
+    dplyr::group_by(.row) |>
+    dplyr::summarise(nrc_score = sum(value), .groups = "drop")
+  classify <- function(score) dplyr::case_when(score > 0 ~ "positive",
+                                                 score < 0 ~ "negative",
+                                                 TRUE ~ "neutral")
+  results <- rows |>
+    dplyr::left_join(bing, by = ".row") |>
+    dplyr::left_join(afinn, by = ".row") |>
+    dplyr::left_join(nrc, by = ".row") |>
+    dplyr::mutate(dplyr::across(dplyr::ends_with("_score"), ~ tidyr::replace_na(.x, 0)),
+                  bing_class = classify(bing_score),
+                  afinn_class = classify(afinn_score),
+                  nrc_class = classify(nrc_score))
+  predictions <- as.matrix(results[, c("bing_class", "afinn_class", "nrc_class")])
+  results$majority_class <- apply(predictions, 1L, function(classes) {
+    counts <- table(factor(classes, levels = c("positive", "neutral", "negative")))
+    if (max(counts) >= 2L) names(counts)[which.max(counts)] else "review"
+  })
+  results$.row <- NULL
+  results
 }
 
 
@@ -3322,6 +3803,184 @@ build_analysis_from_nodes_edges_bundle <- function(bundle, top_n = 20L) {
   )
 }
 
+is_chinese_keyword_matrix_app <- function(df, filename) {
+  if (tolower(tools::file_ext(filename %||% "")) != "csv" ||
+      !is.data.frame(df) || !nrow(df) || ncol(df) < 2L) return(FALSE)
+  if (!all(grepl("^item[0-9]+$", tolower(names(df))))) return(FALSE)
+  values <- as.character(unlist(df, use.names = FALSE))
+  values <- values[!is.na(values) & nzchar(trimws(values)) &
+                     toupper(trimws(values)) != "NA"]
+  length(values) > 0L && any(vapply(values, function(value) {
+    codepoints <- utf8ToInt(value)
+    any((codepoints >= 0x3400L & codepoints <= 0x9FFFL) |
+          (codepoints >= 0x20000L & codepoints <= 0x2FA1FL))
+  }, logical(1)))
+}
+
+pdf_batch_files_app <- function(folder) {
+  folder <- trimws(as.character(folder %||% ""))
+  if (length(folder) != 1L || !nzchar(folder) || !dir.exists(folder))
+    stop("PDF/TXT batch folder does not exist: ", folder)
+  files <- list.files(folder, pattern = "[.](pdf|txt)$", full.names = TRUE,
+                      ignore.case = TRUE, recursive = FALSE)
+  files <- files[!dir.exists(files)]
+  if (!length(files)) stop("No PDF or TXT files found in folder: ", folder)
+  files[order(tolower(basename(files)), basename(files))]
+}
+
+hospital_batch_defaults_app <- data.frame(
+  region = c(rep("台北區", 10), rep("北區", 2), rep("中區", 4),
+             rep("南區", 2), rep("高屏區", 4), "東區"),
+  hospital = c(
+    "國立臺灣大學醫學院附設醫院", "臺北榮民總醫院", "三軍總醫院", "馬偕紀念醫院",
+    "新光吳火獅紀念醫院", "國泰綜合醫院", "臺北市立萬芳醫院", "亞東紀念醫院",
+    "臺北慈濟醫院", "衛生福利部雙和醫院", "國立臺灣大學醫學院附設醫院新竹臺大分院",
+    "林口長庚紀念醫院", "臺中榮民總醫院", "彰化基督教醫院",
+    "中國醫藥大學附設醫院", "中山醫學大學附設醫院",
+    "國立成功大學醫學院附設醫院", "奇美醫院", "高雄榮民總醫院",
+    "高雄醫學大學附設中和紀念醫院", "高雄長庚紀念醫院", "義大醫院",
+    "花蓮慈濟醫院"
+  ),
+  url = c(
+    "https://www.ntuh.gov.tw/ntuh/", "https://www.vghtpe.gov.tw/",
+    "https://www.tsgh.ndmutsgh.edu.tw/", "https://www.mmh.org.tw/home.php",
+    "https://www.skh.org.tw/", "https://www.cgh.org.tw/",
+    "https://www.wanfang.gov.tw/", "https://www.femh.org.tw/mainpage/index",
+    "https://taipei.tzuchi.com.tw/", "https://www.shh.org.tw/",
+    "https://www.hch.gov.tw/", "https://www.cgmh.org.tw/tw/Systems/AreaInfo/5",
+    "https://www.vghtc.gov.tw/", "https://www.cch.org.tw/",
+    "https://www.cmuh.cmu.edu.tw/", "https://www.csh.org.tw/",
+    "https://nckuh.hosp.ncku.edu.tw/", "https://www.chimei.org.tw/",
+    "https://www.vghks.gov.tw/", "https://www.kmuh.org.tw/",
+    "https://www.cgmh.org.tw/tw/Systems/AreaInfo/10",
+    "https://www.edah.org.tw/Center", "https://hlm.tzuchi.com.tw/home/index.php"
+  ), stringsAsFactors = FALSE
+)
+hospital_websites_input_default_app <- paste(
+  paste0(hospital_batch_defaults_app$region, " · ",
+         hospital_batch_defaults_app$hospital, " | ",
+         hospital_batch_defaults_app$url), collapse = "\n")
+
+parse_hospital_websites_input_app <- function(x) {
+  lines <- trimws(unlist(strsplit(paste(as.character(x %||% ""), collapse = "\n"),
+                                   "[\r\n]+", perl = TRUE)))
+  lines <- lines[nzchar(lines)]
+  if (!length(lines)) stop("Enter at least three website URLs, one per line.")
+  rows <- lapply(seq_along(lines), function(i) {
+    line <- lines[i]
+    bar <- regexpr("|", line, fixed = TRUE)[1L]
+    label <- if (bar > 0L) trimws(substr(line, 1L, bar - 1L)) else ""
+    url <- trimws(if (bar > 0L) substr(line, bar + 1L, nchar(line)) else line)
+    if (!grepl("^https?://", url, ignore.case = TRUE) &&
+        grepl("^(?:www[.])?[[:alnum:]-]+(?:[.][[:alnum:]-]+)+(?::[0-9]+)?(?:/|$)",
+              url, perl = TRUE)) url <- paste0("https://", url)
+    if (!grepl("^https?://[^ /]+[.][^ /]+", url, ignore.case = TRUE))
+      stop("Invalid website URL on line ", i, ": ", line)
+    known <- match(url, hospital_batch_defaults_app$url)
+    if (!is.na(known)) return(hospital_batch_defaults_app[known, , drop = FALSE])
+    region <- "自訂"
+    hospital <- sub("^https?://([^/]+).*$", "\\1", url, ignore.case = TRUE)
+    if (nzchar(label)) {
+      label_parts <- strsplit(label, " · ", fixed = TRUE)[[1L]]
+      if (length(label_parts) >= 2L) {
+        region <- trimws(label_parts[1L])
+        hospital <- trimws(paste(label_parts[-1L], collapse = " · "))
+      } else hospital <- label
+    }
+    data.frame(region = region, hospital = hospital, url = url,
+               stringsAsFactors = FALSE)
+  })
+  sites <- do.call(rbind, rows)
+  sites <- sites[!duplicated(sites$url), , drop = FALSE]
+  rownames(sites) <- NULL
+  if (nrow(sites) < 3L)
+    stop("LDA needs at least three distinct website URLs.")
+  sites
+}
+
+word_cloud_nodes_app <- function(a, max_nodes = 23L) {
+  empty <- data.frame(name = character(), value = numeric(), carac = character())
+  if (!is.list(a)) return(empty)
+  nodes <- a$export_nodes
+  if (!is.data.frame(nodes) || !nrow(nodes)) nodes <- a$nodes
+  if (!is.data.frame(nodes) || !nrow(nodes)) nodes <- a$selected
+  if (!is.data.frame(nodes) || !nrow(nodes)) return(empty)
+  name_col <- if ("name" %in% names(nodes)) "name" else
+    if ("term" %in% names(nodes)) "term" else NULL
+  value_col <- if ("value" %in% names(nodes)) "value" else
+    if ("score" %in% names(nodes)) "score" else NULL
+  if (is.null(name_col) || is.null(value_col)) return(empty)
+  cluster_cols <- intersect(c("carac", "cluster", "membership", "topic"), names(nodes))
+  clusters <- if (length(cluster_cols)) as.character(nodes[[cluster_cols[[1L]]]]) else
+    rep(NA_character_, nrow(nodes))
+  out <- data.frame(name = trimws(as.character(nodes[[name_col]])),
+                    value = suppressWarnings(as.numeric(nodes[[value_col]])),
+                    carac = clusters,
+                    stringsAsFactors = FALSE)
+  if (is.data.frame(a$selected) && all(c("term", "topic") %in% names(a$selected))) {
+    missing_cluster <- is.na(out$carac) | !nzchar(out$carac)
+    out$carac[missing_cluster] <- as.character(a$selected$topic[
+      match(out$name[missing_cluster], as.character(a$selected$term))])
+  }
+  out <- out[!is.na(out$name) & nzchar(out$name) &
+               is.finite(out$value) & out$value > 0, , drop = FALSE]
+  out <- out[order(-out$value, out$name), , drop = FALSE]
+  out <- out[!duplicated(out$name), , drop = FALSE]
+  head(out, max(1L, as.integer(max_nodes)))
+}
+
+word_cloud_cluster_colors_app <- function(nodes) {
+  ids <- unique(as.character(nodes$carac))
+  ids <- ids[!is.na(ids) & nzchar(ids)]
+  if (!length(ids)) return(character(0))
+  numeric_ids <- suppressWarnings(as.integer(sub("^C", "", ids)))
+  ids <- ids[order(numeric_ids, ids, na.last = TRUE)]
+  stats::setNames(grDevices::hcl.colors(length(ids), "Dark 3"), ids)
+}
+
+word_cloud_widget_app <- function(nodes, font_scale = 1) {
+  font_scale <- suppressWarnings(as.numeric(font_scale))
+  if (!is.finite(font_scale)) font_scale <- 1
+  font_scale <- min(1.8, max(.5, font_scale))
+  cluster_colors <- word_cloud_cluster_colors_app(nodes)
+  word_colors <- unname(cluster_colors[as.character(nodes$carac)])
+  word_colors[is.na(word_colors)] <- "#4B5563"
+  widget <- wordcloud2::wordcloud2(
+    data.frame(word = nodes$name, freq = nodes$value),
+    size = .27 * font_scale, gridSize = 8,
+    fontFamily = "Microsoft JhengHei, Noto Sans CJK TC, sans-serif",
+    color = word_colors, backgroundColor = "white",
+    minRotation = 0, maxRotation = 0, rotateRatio = 0,
+    shuffle = FALSE, shape = "circle")
+  # The installed wordcloud2 version adds a render hook that references an
+  # undefined JavaScript variable and reloads the page. The cloud needs no hook.
+  widget$jsHooks <- list()
+  widget
+}
+
+lda_topic_editor_lines_app <- function(topics) {
+  if (!is.data.frame(topics) || !nrow(topics) ||
+      !all(c("topic", "label") %in% names(topics))) return("")
+  paste(as.character(topics$label), collapse = "\n")
+}
+
+apply_lda_topic_labels_app <- function(a, labels) {
+  if (!is.list(a) || !is.data.frame(a$lda_topics) || !length(labels)) return(a)
+  topic_ids <- as.character(a$lda_topics$topic)
+  matched <- labels[topic_ids]
+  use <- !is.na(matched) & nzchar(matched)
+  a$lda_topics$label <- as.character(a$lda_topics$label)
+  a$lda_topics$label[use] <- unname(matched[use])
+  if (is.data.frame(a$lda_articles) && "topic" %in% names(a$lda_articles))
+    a$lda_articles$topic_label <- a$lda_topics$label[
+      match(a$lda_articles$topic, a$lda_topics$topic)]
+  if (is.list(a$lda_tree) && is.data.frame(a$lda_tree$nodes) &&
+      "topic" %in% names(a$lda_tree$nodes))
+    a$lda_tree$nodes$topic_label <- a$lda_topics$label[
+      match(a$lda_tree$nodes$topic, a$lda_topics$topic)]
+  a
+}
+
 default_stopwords <- unique(c(
   tidytext::stop_words$word,
   letters,
@@ -3350,6 +4009,20 @@ is_valid_token <- function(x, min_chars = 3L) {
   ok
 }
 
+is_paper_boilerplate_phrase <- function(x) {
+  x <- tolower(trimws(as.character(x)))
+  x[is.na(x)] <- ""
+  grepl("^(?:(?:in|of) )?(?:this|the present) paper(?:\\b|$)", x, perl = TRUE)
+}
+
+# News attribution tags describe who spoke, not the article's topic. Keep
+# their surrounding sentence intact so meaningful nearby phrases remain.
+is_reporting_attribution_phrase_app <- function(x) {
+  x <- tolower(trimws(as.character(x)))
+  x[is.na(x)] <- ""
+  grepl("^(?:(?:he|she|it) (?:said|says)|(?:they|we|i) (?:said|say))$", x, perl = TRUE)
+}
+
 is_noise_phrase <- function(x) {
   x <- tolower(trimws(as.character(x)))
   x[is.na(x)] <- ""
@@ -3358,12 +4031,14 @@ is_noise_phrase <- function(x) {
     x,
     "\\b(doi|https?|www|org|com|net|html|pdf|cran|package|softwarex|license|copyright|received|accepted|available|references?)\\b"
   )
+  paper_boilerplate <- is_paper_boilerplate_phrase(x)
   too_numeric <- vapply(strsplit(x, "[[:space:]]+"), function(v) {
     v <- v[nzchar(v)]
     if (!length(v)) return(TRUE)
     mean(str_detect(v, "^[0-9_./:-]+$")) >= 0.5
   }, logical(1))
-  !has_alpha | has_bad | too_numeric
+  !has_alpha | has_bad | paper_boilerplate |
+    is_reporting_attribution_phrase_app(x) | too_numeric
 }
 
 clean_term <- function(x) {
@@ -3411,6 +4086,73 @@ remove_reference_noise <- function(docs_tbl) {
   docs_tbl |>
     mutate(text = vapply(as.character(text), strip_author_metadata_and_references_app, character(1))) |>
     filter(!is.na(text), nzchar(trimws(text)))
+}
+
+select_manuscript_sections_app <- function(docs_tbl) {
+  if (!is.data.frame(docs_tbl) || !"text" %in% names(docs_tbl) || !nrow(docs_tbl))
+    return(docs_tbl)
+  row_lines <- lapply(as.character(docs_tbl$text), function(z)
+    strsplit(gsub("\r\n?", "\n", z, perl = TRUE), "\n", fixed = TRUE)[[1]])
+  lines <- unlist(row_lines, use.names = FALSE)
+  if (!length(lines)) return(docs_tbl)
+  owner <- rep(seq_along(row_lines), lengths(row_lines))
+  clean <- trimws(gsub("[[:blank:]]+", " ", lines, perl = TRUE))
+  heading <- function(z, names) grepl(
+    paste0("^(?:[0-9]+(?:[.][0-9]+)*[.)]?[[:space:]]*|[一二三四五六七八九十壹貳參肆伍陸柒捌玖拾]+[、.．][[:space:]]*)?(?:",
+           names, ")[[:space:]:：]*$"), z, ignore.case = TRUE, perl = TRUE)
+  abstract <- which(heading(clean, "Abstract|摘要|摘要內容"))
+  introduction <- which(heading(clean, "Introduction|Background|前言|引言|緒論|绪论"))
+  start <- if (length(abstract)) abstract[[1L]] else
+    if (length(introduction)) introduction[[1L]] else 1L
+  # The heading may share a PDF line with text from the other column.
+  end_heading <- grepl(
+    "^[[:space:]]*(?:參考文獻|参考文献|參考|References|Bibliography|作者簡介|作者介绍|附錄|附录|Appendix|Acknowledg(?:e)?ments?|致謝|致谢|Funding|Declaration)(?:[[:space:]]{2,}|$|[:：])",
+    lines, ignore.case = TRUE, perl = TRUE)
+  end_at <- which(end_heading & seq_along(lines) > start)
+  stop_at <- if (length(end_at)) end_at[[1L]] else length(lines) + 1L
+  if (length(end_at) && stop_at > start + 1L) {
+    # Two-column PDF extraction can place the first citation immediately above
+    # the References heading. Trim numbered citations in that short lead-in.
+    lead <- seq.int(max(start + 1L, stop_at - 20L), stop_at - 1L)
+    if (length(lead)) {
+      ref_line <- grepl("^[[:space:]]*(?:\\[[0-9]{1,3}\\]|[0-9]{1,3}[.])[[:space:]]+(?:[A-Z][A-Za-z-]+|[\\p{Han}]{2,4})",
+                        clean[lead], perl = TRUE)
+      if (any(ref_line)) stop_at <- lead[which(ref_line)[[1L]]]
+    }
+  }
+  keep <- seq_along(lines) >= start & seq_along(lines) < stop_at
+  author_list <- grepl("^[\\p{Han}]{2,4}(?:[、，,][[:space:]]*[\\p{Han}]{2,4})+[*]?$|^[A-Za-z-]+(?:[[:space:]][A-Za-z-]+){1,3}(?:,[[:space:]][A-Za-z-]+(?:[[:space:]][A-Za-z-]+){1,3})+[*]?$",
+                       clean, perl = TRUE)
+  keep[author_list] <- FALSE
+
+  # Preserve the manuscript title immediately before the first abstract, but
+  # not the author and affiliation lines between the title and abstract.
+  if (length(abstract) && abstract[[1L]] > 1L) {
+    pre <- seq_len(abstract[[1L]] - 1L)
+    title_ok <- nchar(clean[pre], type = "chars") >= 8L &
+      !grepl("@|https?://|\\b(?:doi|orcid|copyright|received|accepted|corresponding|vol[.]|issn)\\b|通訊作者|通讯作者|服務機構|服务机构|中文姓名|英文姓名|醫療資訊雜誌第",
+             clean[pre], ignore.case = TRUE, perl = TRUE) &
+      !grepl("(?:醫院|医院|大學|大学|學院|学院|研究所|科|系|中心|Department|University|Hospital|Institute)[[:space:]]*[*]?$",
+             clean[pre], ignore.case = TRUE, perl = TRUE) &
+      !author_list[pre] &
+      !grepl("^(?:The Journal|Journal of|Vol[.]|Copyright|作者|Authors?[:：])",
+             clean[pre], ignore.case = TRUE, perl = TRUE)
+    candidates <- pre[title_ok]
+    if (length(candidates)) {
+      last <- tail(candidates, 1L)
+      title_lines <- last
+      while (length(title_lines) < 3L && min(title_lines) > 1L &&
+             (min(title_lines) - 1L) %in% candidates)
+        title_lines <- c(min(title_lines) - 1L, title_lines)
+      keep[title_lines] <- TRUE
+    }
+  }
+  out <- docs_tbl
+  out$text <- vapply(seq_len(nrow(out)), function(i)
+    paste(lines[keep & owner == i], collapse = "\n"), character(1))
+  out <- out[nzchar(trimws(out$text)), , drop = FALSE]
+  rownames(out) <- NULL
+  out
 }
 
 # ---- ChatGPT-like exact phrase helpers ----
@@ -4023,8 +4765,8 @@ prep_docs <- function(df, text_col = NULL, doc_col = NULL) {
   if (!is.null(text_col) && nzchar(text_col) && text_col %in% names(df)) {
     out <- df |>
       mutate(
-        doc_id = if (!is.null(doc_col) && nzchar(doc_col) && doc_col %in% names(df)) as.character(.data[[doc_col]]) else as.character(seq_len(n())),
-        text = as.character(.data[[text_col]])
+        doc_id = if (!is.null(doc_col) && nzchar(doc_col) && doc_col %in% names(df)) .valid_utf8_text_app(.data[[doc_col]]) else as.character(seq_len(n())),
+        text = .valid_utf8_text_app(.data[[text_col]])
       ) |>
       filter(!is.na(text), str_trim(text) != "") |>
       select(doc_id, text)
@@ -4032,8 +4774,8 @@ prep_docs <- function(df, text_col = NULL, doc_col = NULL) {
     if (!all(c("doc_id", "text") %in% names(df))) stop("Input must contain a text column, or already have doc_id and text.")
     out <- df |>
       mutate(
-        doc_id = as.character(doc_id),
-        text = as.character(text)
+        doc_id = .valid_utf8_text_app(doc_id),
+        text = .valid_utf8_text_app(text)
       ) |>
       filter(!is.na(text), str_trim(text) != "") |>
       select(doc_id, text)
@@ -4507,6 +5249,7 @@ strict_en_tail_term_ok_app <- function(term, author_keyword = FALSE, max_words =
   term <- normalize_author_keyword_for_tail_app(term)
   if (!length(term) || !nzchar(term[[1]])) return(FALSE)
   term <- term[[1]]
+  if (is_reporting_attribution_phrase_app(term)) return(FALSE)
   if (isTRUE(author_keyword)) return(TRUE)
 
   if (grepl("[0-9]", term, perl = TRUE)) return(FALSE)
@@ -4858,9 +5601,12 @@ openai_extract_doc_terms_app <- function(docs_tbl, top_n = 20L, author_keywords 
         list(role = "user", content = user_prompt)
       )
     )) |>
-    httr2::req_timeout(90)
+    httr2::req_timeout(90) |>
+    httr2::req_error(is_error = function(resp) FALSE)
 
   resp <- httr2::req_perform(req)
+  if (httr2::resp_status(resp) >= 400L)
+    stop(openai_api_error_message_app(resp), call. = FALSE)
   body <- httr2::resp_body_json(resp, simplifyVector = FALSE)
   content <- body$choices[[1]]$message$content %||% ""
   terms <- parse_api_terms_json_app(content)
@@ -5068,7 +5814,8 @@ rank_all_terms <- function(doc_terms) {
       exact_surface_phrase = exact_surface_phrase %in% TRUE,
       author_keyword = author_keyword %in% TRUE
     ) |>
-    filter(nzchar(term), !is_noise_phrase(term) | author_keyword) |>
+    filter(nzchar(term), !is_paper_boilerplate_phrase(term),
+           !is_noise_phrase(term) | author_keyword) |>
     group_by(doc_id, term) |>
     summarise(
       n = n(),
@@ -5879,7 +6626,7 @@ readme_rm_homepage_panel_app <- function() {
     ),
     tags$p(
       style = "font-size:16px;margin-top:10px;",
-      HTML("After choosing a mode, complete <b style='color:red;'>Step A (Upload data file)</b> and <b style='color:red;'>Step B (Author input keywords forced into Step 3)</b>, then press <b>Step C: Run / reRUN</b>. The app waits for the Run button instead of auto-starting after upload.")
+      HTML("Choose a mode, then upload a document, select a URL, or paste text. Add author keywords if needed. For OpenAI API, validate the key; validation runs a ready source automatically. If the key is already validated, the OpenAI API button runs the ready source. These API buttons require a successful API extraction; the API-first dropdown option permits ESSPE fallback. The status and Processing log show the actual extraction engine.")
     )
   )
 }
@@ -6078,9 +6825,25 @@ ui <- fluidPage(
         "Upload data file",
         accept = c(".csv", ".xlsx", ".xls", ".txt", ".docx", ".pdf")
       ),
+      selectInput("upload_source_mode", "Uploaded file source",
+        choices = c("PDF or DOCX file" = "pdf_docx",
+                    "WoSCC Excel: DOI Link (DI)" = "doi_link",
+                    "WoSCC Excel: Abstract & Article Title (AB + TI)" = "abstract_title",
+                    "WoSCC Excel: Author Keywords (DE)" = "author_keywords",
+                    "WoSCC Excel: Keywords Plus (ID)" = "keywords_plus"),
+        selected = "pdf_docx"),
+      numericInput("excel_row_limit", "Number of rows for computation (Excel only)",
+                   value = 100, min = 1, step = 1),
+      tags$small("Excel choices use WoSCC 79-column .xls/.xlsx exports (DI, TI, AB, DE, ID or full column names). DOI Link fetches article text; keyword modes use only their selected keyword column. Source/Target co-word sheets continue to work automatically."),
       tags$div(
         class = "pasteTextBox",
         checkboxInput("use_paste_input", "Analyze pasted text instead of uploaded file or URL", value = FALSE),
+        checkboxInput("paste_references_only", "References only: AMA author–journal co-occurrence", value = FALSE),
+        checkboxInput("check_citation_sequence", "Check sequential [n] citations throughout pasted document", value = FALSE),
+        uiOutput("citation_sequence_audit"),
+        checkboxInput("check_pasted_sentiment", "Sentiment analysis for each pasted row (Bing, AFINN, NRC)", value = FALSE),
+        tags$small("For sentiment analysis, paste CSV with a text column (optional id and reference columns), or one response per line. Results appear in the Sentiment analysis tab."),
+        tags$small("When checked, analyze pasted references or an uploaded PubMed Summary .txt file. AMA-like entries and PubMed's numbered, wrapped Summary records are supported. Each author–journal pair contributes one co-occurrence."),
         textAreaInput(
           "paste_text_input",
           "Paste text for semantic phrase extraction",
@@ -6093,7 +6856,7 @@ ui <- fluidPage(
             sep = "\n"
           )
         ),
-        tags$small("When checked, the app analyzes this pasted text as the input document. This bypasses website blocking and still runs the same Step 1–4 semantic phrase extraction pipeline.")
+        tags$small("When checked, the app analyzes the pasted text instead of a file or URL. Paste enough title, abstract, and body text for at least two usable text units. Chinese document mode uses the semantic API when API-only or API-first is selected.")
       ),
       checkboxInput("use_url_input", "Analyze URL link instead of uploaded file", value = FALSE),
       textInput("url_input", "URL link for HTML/PDF/TXT/CSV/XLSX/DOCX", value = "https://pmc.ncbi.nlm.nih.gov/articles/PMC12466245/", placeholder = "https://pmc.ncbi.nlm.nih.gov/articles/PMC12466245/"),
@@ -6102,8 +6865,8 @@ ui <- fluidPage(
       uiOutput("doc_col_ui"),
       checkboxInput("exclude_refs", "Exclude references / DOI / URL-like lines", value = TRUE),
       checkboxInput("protect_author_keywords", "Author-keyword protection: force author-defined keywords into candidates and protect them in Top-N", value = TRUE),
-      checkboxInput("chinese_doc_mode", "Chinese document mode: semantic API prompt or rule-based Chinese extraction", value = FALSE),
-      tags$small(HTML("Check this for Chinese manuscripts. If API mode is Auto/API-first/API-only and OPENAI_API_KEY exists, the app uses a Chinese semantic prompt for ChatGPT-like concept naming; otherwise it falls back to <b>zh_tail_keyword_engine.R</b>.")),
+      checkboxInput("chinese_doc_mode", "Chinese document mode", value = FALSE),
+      tags$small(HTML("Check this for Chinese manuscripts. API-only requires Chinese semantic extraction from OpenAI; API-first can fall back to direct-safe rule-based extraction.")),
       tags$div(
         class = "manualKwBox",
         textAreaInput(
@@ -6115,7 +6878,7 @@ ui <- fluidPage(
         ),
         tags$small("Default is empty. These user-provided keywords are forced into Step 3 because some author keywords are difficult to extract from PDFs or DOCX files.")
       ),
-      checkboxInput("apply_chatgpt_filter", "ChatGPT-like filtering: remove weak phrase fragments and prefer meaningful exact phrases", value = TRUE),
+      checkboxInput("apply_chatgpt_filter", "Final phrase filter (all modes): remove weak fragments and prefer exact phrases", value = TRUE),
       checkboxInput("semantic_top20_by_row", "Semantic phrase Top 20 by row for CSV download (keeps original v2 semantic extraction rule)", value = FALSE),
       selectInput(
         "api_extract_mode",
@@ -6129,7 +6892,7 @@ ui <- fluidPage(
         ),
         selected = "specter2"
       ),
-      tags$small(HTML("Default mode is <b>SPECTER2</b>. In <b>Chinese document mode</b>, choose Auto/API-first/API-only and provide a validated OpenAI API key to use the semantic API prompt; ESSPE-only uses rule-based zh-tail fallback. SPECTER2 adds an embedding-assisted Step-1 source when the local Python transformer environment is available.")),
+      tags$small(HTML("Default mode is <b>SPECTER2</b>. OpenAI API phrase extraction accepts pasted text, uploaded documents, and URL text. Chinese document mode uses the Chinese semantic API prompt in API-only/API-first mode. SPECTER2 adds an embedding-assisted Step-1 source when the local Python transformer environment is available.")),
       tags$div(
         class = "openaiApiKeyBox",
         tags$b("OpenAI API key for OpenAI API mode"),
@@ -6147,7 +6910,7 @@ ui <- fluidPage(
         uiOutput("openai_api_key_validation_box"),
         tags$div(
           class = "openaiApiKeyHint",
-          HTML("The key is used only for this Shiny session. Click <b>Validate API key & Run</b>; if validation succeeds and an input source is ready, analysis will run immediately in OpenAI API mode.")
+          HTML("Click <b>Validate API key & Run</b>; if validation succeeds and a pasted text, uploaded document, or URL source is ready, analysis starts in API-only mode. Key validation checks authentication only; it does not confirm available API credits or rate-limit capacity. API-only reports the extraction error instead of switching to ESSPE.")
         )
       ),
       uiOutput("openai_api_sidebar_status"),
@@ -6168,6 +6931,9 @@ ui <- fluidPage(
       actionButton("run", "Run / re-run analysis"),
       actionButton("run_demo", "Run Demo: SOFTX-S-26-00528.pdf"),
       tags$small("Uses SOFTX-S-26-00528.pdf located in the app.R folder as the demo upload."),
+      textInput("pdf_batch_folder", "PDF/TXT batch folder", value = "F:/submissionTO/pdf"),
+      actionButton("run_pdf_batch", "Run PDF/TXT folder batch (LDA)"),
+      tags$small("Reads each PDF or TXT file in this server folder as one LDA article. When Chinese document mode is checked, Chinese documents use the selected API or rule-based extractor; documents without substantial Chinese text remain unclassified."),
       br(),
       br(),
       tags$div(
@@ -6197,21 +6963,61 @@ ui <- fluidPage(
         strong("Behavior: "),
         "The app waits after upload. Choose a mode, enter optional author keywords, then click Run / re-run analysis. ",
         "The XLSX export contains exactly two analysis sheets: nodes and edges."
+      ),
+      tags$div(
+        class = "hospitalWebsiteBox",
+        style = "background:#E8F5E9;border:2px solid #81C784;border-radius:10px;padding:12px;margin-top:16px;",
+        tags$h4("Taiwan medical center websites", style = "margin-top:0;color:#1B5E20;font-weight:800;"),
+        tags$small("Edit the list below. Each line is one website for phrase extraction and LDA topics. Use a URL alone or Hospital name | URL."),
+        tags$div(
+          style = "background:#F6FFF7;padding:8px;border:1px solid #A5D6A7;",
+          textAreaInput("hospital_websites", "Websites",
+                        value = hospital_websites_input_default_app,
+                        rows = 14, width = "100%")
+        ),
+        numericInput("hospital_lda_nodes", "Article nodes in LDA dendrogram",
+                     value = 20L, min = 6L, max = 100L, step = 1L),
+        checkboxInput("hospital_chinese_mode", "Chinese character phrase extraction", value = TRUE),
+        tags$small("Checked: Chinese semantic API or rule-based extraction, using the API source selected above. Uncheck to use English phrase extraction. Website terms must occur in fetched page text."),
+        tags$br(),
+        actionButton("run_hospital_websites", "Run hospital website batch",
+                     style = "background:#2E7D32;color:white;font-weight:bold;border-color:#1B5E20;")
       )
     ),
     mainPanel(
       readme_rm_homepage_panel_app(),
       verbatimTextOutput("run_status"),
+      verbatimTextOutput("engine_status"),
       uiOutput("done_status"),
       tabsetPanel(
         id = "main_tabs",
         tabPanel("Preview", DTOutput("preview")),
         tabPanel("Top 20 phrases", DTOutput("topic_terms")),
+        tabPanel("LDA topics",
+                 tags$p(class = "run-help", "Contained Chinese phrase variants in the same preliminary LDA topic are merged, counted again, and refitted before plotting. Top terms and the topic label use total phrase frequency; the probability column shows LDA's topic-word ranking."),
+                 DTOutput("lda_topics"),
+                 tags$h4("Edit LDA topic labels"),
+                 tags$p(class = "run-help", "Generated topic labels appear below in topic order. Edit one label per line, keeping the same number of lines, then update to redraw the topic table, article frequency, and dendrogram. Fitted probabilities and article assignments stay the same."),
+                 textAreaInput("lda_topic_labels_text", "Topic labels (one per line, in topic order)", value = "", rows = 7, width = "100%"),
+                 fluidRow(
+                   column(6, actionButton("update_lda_topic_labels", "Update topics and rerun visualization", class = "btn-primary")),
+                   column(6, actionButton("reset_lda_topic_labels", "Reset topic labels"))
+                 ),
+                 textOutput("lda_topic_labels_status"),
+                 tags$h4("Article frequency by LDA topic"),
+                 textOutput("lda_topic_frequency_note"),
+                 plotOutput("lda_topic_frequency", height = "520px"),
+                 tags$h4("LDA topic article dendrogram"),
+                 tags$p(class = "run-help", "LDA assigns each input row to its strongest topic. Source/Target co-word rows are treated as term pairs. Website batches use the dendrogram node count in the website panel; other article bundles show up to four rows per topic. Each follower keeps its strongest shared-term link to an earlier row in that topic. Node value is citations when available, co-word Weight for co-word sheets, or the number of extracted phrases otherwise. No FLCA reclustering is used."),
+                 plotOutput("lda_article_dendrogram", height = "1050px"),
+                 uiOutput("failed_websites_panel"),
+                 tags$h4("Input rows and assigned topics"), DTOutput("lda_articles"),
+                 tags$h4("Topic-count coherence"), DTOutput("lda_coherence")),
         tabPanel(
           span(style = "color:#c62828; font-weight:900;", "Final Nodes Editor"),
           tags$div(
             class = "run-help",
-            HTML("<b>Adaptive graphical abstract editor:</b> the final Top-20 nodes are filled automatically after analysis. Revise node names directly in the box, one per line. Keep the same order and count, then click <b>Update nodes and rerun visualization</b>. The app will remap nodes and edges, then redraw Network, SSplot, Kano, Sankey, and Chord without changing the original evidence table.")
+            HTML("<b>Adaptive graphical abstract editor:</b> the final selected nodes are filled automatically after analysis, including LDA phrase nodes. Revise node names directly in the box, one per line. Keep the same order and count, then click <b>Update nodes and rerun visualization</b>. The app will remap graphical nodes and edges and redraw the plots. For LDA, topic labels and the article dendrogram update too; fitted probabilities and article assignments remain the original analysis.")
           ),
           textAreaInput("final_nodes_text", "Final Top-20 nodes$name (auto-filled; edit one node per line)", value = "", rows = 22, width = "100%"),
           fluidRow(
@@ -6227,14 +7033,42 @@ ui <- fluidPage(
           "Theme",
           tags$div(
             class = "run-help",
-            HTML("<b>Theme summary:</b> each row uses the FLCA cluster leader as the cluster theme and reports the AAC value for that cluster. The phrases shown are from the final Top-20 nodes.")
+            HTML("<b>Theme summary:</b> each row uses the leading phrase as the topic theme and reports its AAC value. Excel article bundles use LDA topics; other inputs use FLCA clusters. The phrases shown are from the final Top-20 nodes.")
           ),
           uiOutput("theme_cards"),
           plotOutput("theme_aac_plot", height = "420px"),
           tags$hr(),
           DTOutput("theme_table")
         ),
-        tabPanel("Network", tags$div(class = "run-help", HTML("<b>Legend:</b> star-shaped nodes (★) are cluster leaders; circles are followers. Only final leader → follower edges are shown.")), visNetworkOutput("net", height = "700px")),
+        tabPanel("Network",
+                 tags$div(class = "run-help", HTML("<b>Legend:</b> star-shaped nodes (★) are topic leaders; circles are followers. For Excel article bundles, colors are LDA topics and links count articles sharing both phrases.")),
+                 sliderInput("network_font_scale", "Font size scale",
+                             min = 0.4, max = 1.5, value = 0.7, step = 0.1),
+                 visNetworkOutput("net", height = "700px")),
+        tabPanel("Word cloud",
+                 tags$p(class = "run-help", "Words come from the final FLCA or LDA nodes. Size follows nodes$value; color identifies nodes$carac (the FLCA cluster or LDA topic). Use Font scale to adjust spacing."),
+                 textOutput("word_cloud_note"),
+                 uiOutput("word_cloud_cluster_legend"),
+                 sliderInput("word_cloud_font_scale", "Font scale",
+                             min = .5, max = 1.8, value = 1, step = .1),
+                 tags$div(style = "width:100%;border:1px solid #DDD;background:white;padding:8px;",
+                          wordcloud2::wordcloud2Output("word_cloud",
+                                                      width = "100%",
+                                                      height = "700px"))),
+        tabPanel("Dendrogram",
+          tags$h4("Topic dendrogram"),
+          tags$div(class = "run-help",
+            "The tree uses the same final topic nodes and leader–follower links as Network. ",
+            "Node colors identify clusters; red stems mark leaders, grey stems mark followers, ",
+            "and dashed guides connect separate trees. Purple crosses mark red/grey junctions. AMA node labels show references per term (nodes$value); grey subbranch labels show author–journal occurrences (nodes$value2). Chinese whole-document node labels show raw phrase occurrences; their nodes$value remains the ranking score. Other links show WCD."
+          ),
+          plotOutput("flca_dendrogram", height = "1050px")
+        ),
+        tabPanel("Reference co-word", DTOutput("reference_pairs")),
+        tabPanel("Sentiment analysis",
+                 tags$p(class = "run-help", "Bing, AFINN, and NRC scores classify each pasted row. The majority class is marked review when all three disagree. Reference labels, when supplied, are shown for comparison."),
+                 DTOutput("pasted_sentiment_results"),
+                 downloadButton("download_pasted_sentiment_csv", "Download sentiment results CSV")),
         tabPanel("SSplot", plotOutput("ssplot", height = "760px")),
         tabPanel(span(style = "color:#c62828; font-weight:700;", "AAC dashboard"), uiOutput("aac_cards"), plotOutput("aac_plot", height = "420px"), DTOutput("aac_table"), tags$hr(), tags$h4("Interactive AAC formula demo"), div(class = "aacBox", textOutput("aac_demo_txt")), div(class = "subtxt", textOutput("aac_demo_abc_txt")), sliderInput("aac_demo_B", "Adjust B: A = 2.99 - B, C = 0.01", min = 0.01, max = 1.45, value = 0.8, step = 0.001), plotOutput("aac_demo_plot", height = "360px")),
         tabPanel("Kano",
@@ -6250,6 +7084,7 @@ ui <- fluidPage(
                    column(3, numericInput("chord_min_wcd", "Minimum WCD shown", value = 1, min = 1, step = 1)),
                    column(3, numericInput("chord_groupname_padding", "Label padding", value = 6, min = 0, max = 40, step = 1)),
                    column(3, sliderInput("chord_transparency", "Ribbon transparency", min = 0, max = 0.9, value = 0.25, step = 0.05)),
+                   column(3, sliderInput("chord_size", "Chord diameter (px)", min = 450, max = 1100, value = 720, step = 50)),
                    column(3, checkboxInput("chord_force_circlize", "Force circlize color test", value = FALSE)),
                    column(3, checkboxInput("chord_show_tables", "Show nodes/edges tables", value = TRUE))
                  ),
@@ -6527,8 +7362,8 @@ ui <- fluidPage(
   # Earlier versions only remapped name/term/label. Network/SSplot/Kano/Sankey
   # may also read leader, cluster_leader, neighbor_name, theme_leader, from/to,
   # source/target, or other exact node-name character cells.
-  map <- as.character(map)
-  names(map) <- as.character(names(map))
+  map_names <- names(map)
+  map <- stats::setNames(as.character(map), as.character(map_names))
   map <- map[nzchar(names(map)) & nzchar(map)]
   if (!length(map)) return(df)
 
@@ -6657,11 +7492,62 @@ ui <- fluidPage(
   df
 }
 
+# LDA editor changes are display labels. Keep the fitted topic probabilities,
+# article assignments, and full phrase evidence tied to their original terms.
+.v27_apply_lda_node_editor_app <- function(a, new_names) {
+  old_names <- as.character(a$selected$term)
+  map <- stats::setNames(as.character(new_names), old_names)
+  remap <- function(x) .v7_remap_vec_app(x, map)
+  a$selected$term <- remap(a$selected$term)
+  if ("leader" %in% names(a$selected)) a$selected$leader <- remap(a$selected$leader)
+  for (nm in c("nodes", "export_nodes", "sil_df", "cluster_summary", "aac_dashboard")) {
+    if (is.data.frame(a[[nm]])) a[[nm]] <- .v7_remap_node_df_app(a[[nm]], map)
+  }
+  for (nm in c("edges", "export_edges", "co_edges")) {
+    if (is.data.frame(a[[nm]])) {
+      for (cc in intersect(names(a[[nm]]), c("term1", "term2", "from", "to", "source", "target")))
+        a[[nm]][[cc]] <- remap(a[[nm]][[cc]])
+    }
+  }
+  if (is.data.frame(a$lda_topics)) {
+    a$lda_topics$label <- remap(a$lda_topics$label)
+    if ("top_terms" %in% names(a$lda_topics)) {
+      a$lda_topics$top_terms <- vapply(strsplit(as.character(a$lda_topics$top_terms), "; ", fixed = TRUE),
+        function(terms) paste(remap(terms), collapse = "; "), character(1))
+    }
+  }
+  if (is.data.frame(a$lda_articles) && "topic_label" %in% names(a$lda_articles))
+    a$lda_articles$topic_label <- a$lda_topics$label[match(a$lda_articles$topic, a$lda_topics$topic)]
+  if (is.list(a$lda_tree) && is.data.frame(a$lda_tree$nodes) &&
+      "topic_label" %in% names(a$lda_tree$nodes))
+    a$lda_tree$nodes$topic_label <- a$lda_topics$label[
+      match(a$lda_tree$nodes$topic, a$lda_topics$topic)]
+  if (requireNamespace("igraph", quietly = TRUE)) {
+    vertices <- data.frame(name = a$selected$term, stringsAsFactors = FALSE)
+    ed <- a$edges
+    if (is.data.frame(ed) && nrow(ed) && all(c("term1", "term2") %in% names(ed))) {
+      w <- if ("WCD" %in% names(ed)) ed$WCD else rep(1, nrow(ed))
+      a$graph <- igraph::graph_from_data_frame(
+        data.frame(from = ed$term1, to = ed$term2, weight = w),
+        directed = TRUE, vertices = vertices)
+    } else {
+      a$graph <- igraph::make_empty_graph(n = nrow(vertices), directed = TRUE)
+      igraph::V(a$graph)$name <- vertices$name
+    }
+  }
+  if (is.data.frame(a$extraction_log))
+    a$extraction_log <- rbind(a$extraction_log,
+      data.frame(item = "lda_final_nodes_editor", value = paste(new_names, collapse = " | ")))
+  a
+}
+
 .v26_apply_node_editor_direct_app <- function(a, new_names) {
   if (is.null(a) || !is.list(a) || !length(new_names)) return(a)
   new_names <- trimws(as.character(new_names))
   new_names <- new_names[!is.na(new_names) & nzchar(new_names)]
   if (!length(new_names)) return(a)
+  if (is.data.frame(a$lda_topics))
+    return(.v27_apply_lda_node_editor_app(a, new_names))
 
   map <- .v26_collect_rowwise_node_maps_app(a, new_names)
   old0 <- .v7_node_names_from_analysis_app(a)
@@ -6722,7 +7608,6 @@ ui <- fluidPage(
 }
 
 server <- function(input, output, session) {
-
   observeEvent(input$mode_specter2, {
     updateSelectInput(session, "api_extract_mode", selected = "specter2")
     showNotification("SPECTER2 mode selected. Upload data and click Run / re-run analysis.", type = "message", duration = 4)
@@ -6734,8 +7619,35 @@ server <- function(input, output, session) {
   }, ignoreInit = TRUE)
 
   observeEvent(input$mode_api, {
-    updateSelectInput(session, "api_extract_mode", selected = "api_first")
-    showNotification("OpenAI API mode selected. Paste API key, then click Validate API key & Run.", type = "message", duration = 5)
+    updateSelectInput(session, "api_extract_mode", selected = "api_only")
+    key_entered <- nzchar(trimws(as.character(input$openai_api_key_input %||% "")))
+    key_ready <- if (key_entered) isTRUE(openai_api_key_valid()) else openai_api_key_available_app()
+    if (!key_ready) {
+      showNotification("OpenAI API mode selected. Paste the key and click Validate API key & Run.", type = "message", duration = 6)
+      return(invisible(NULL))
+    }
+    source <- current_source_mode_app()
+    ready <- if (identical(source, "paste")) nzchar(trimws(input$paste_text_input %||% "")) else
+      if (identical(source, "url")) nzchar(trimws(input$url_input %||% "")) else
+        if (identical(source, "upload")) !is.null(input$file) else FALSE
+    if (!ready) {
+      showNotification("OpenAI API mode selected. Upload a file, select a URL, or paste text, then click Run / re-run analysis.", type = "message", duration = 6)
+      return(invisible(NULL))
+    }
+    reference_source <- identical(source, "paste") ||
+      (identical(source, "upload") && !is.null(input$file) &&
+         identical(tolower(tools::file_ext(input$file$name)), "txt"))
+    if (isTRUE(input$paste_references_only) && reference_source) {
+      showNotification("References only mode analyzes author-journal pairs. Turn it off to extract semantic terms with the API.", type = "warning", duration = 8)
+      return(invisible(NULL))
+    }
+    next_run_api_mode("api_only")
+    processing_now(TRUE)
+    last_done("<b>OpenAI API mode selected.</b> Running the ready input source now.")
+    showNotification("Running the selected input in OpenAI API-only mode.", type = "message", duration = 5)
+    session$onFlushed(function() {
+      run_counter(isolate(run_counter()) + 1L)
+    }, once = TRUE)
   }, ignoreInit = TRUE)
 
   observeEvent(input$mode_network, {
@@ -6785,21 +7697,31 @@ server <- function(input, output, session) {
       Sys.setenv(OPENAI_API_KEY = key)
       openai_api_key_valid(TRUE)
       openai_api_key_validation_message(msg)
-      showNotification("OpenAI API key validated. OpenAI API mode will run now if an input source is ready.", type = "message", duration = 5)
-      updateSelectInput(session, "api_extract_mode", selected = "api_first")
+      updateSelectInput(session, "api_extract_mode", selected = "api_only")
       ready_to_run <- FALSE
+      source <- current_source_mode_app()
       try({
-        ready_to_run <- isTRUE(using_paste()) && nzchar(trimws(input$paste_text_input %||% ""))
-        ready_to_run <- ready_to_run || (isTRUE(using_url()) && nzchar(trimws(input$url_input %||% "")))
-        ready_to_run <- ready_to_run || (!isTRUE(using_paste()) && !isTRUE(using_url()) && !is.null(input$file))
+        ready_to_run <- identical(source, "paste") && nzchar(trimws(input$paste_text_input %||% ""))
+        ready_to_run <- ready_to_run || (identical(source, "url") && nzchar(trimws(input$url_input %||% "")))
+        ready_to_run <- ready_to_run || (identical(source, "upload") && !is.null(input$file))
       }, silent = TRUE)
-      if (isTRUE(ready_to_run)) {
+      reference_source <- identical(source, "paste") ||
+        (identical(source, "upload") && !is.null(input$file) &&
+           identical(tolower(tools::file_ext(input$file$name)), "txt"))
+      specialized_source <- isTRUE(input$paste_references_only) && reference_source
+      if (isTRUE(ready_to_run) && !specialized_source) {
+        showNotification("OpenAI API key validated. Running the selected input in API-only mode.", type = "message", duration = 5)
+        next_run_api_mode("api_only")
         processing_now(TRUE)
         processing_log(tibble(time = character(), status = character(), step = character(), elapsed_sec = numeric(), n = character(), details = character(), preview = character()))
         last_done("<b>OpenAI API key validated.</b> Running OpenAI API mode now.")
         session$onFlushed(function() {
           run_counter(isolate(run_counter()) + 1L)
         }, once = TRUE)
+      } else if (specialized_source) {
+        showNotification("API key validated. References only mode bypasses semantic terms; turn it off to run the API extractor.", type = "warning", duration = 8)
+      } else {
+        showNotification("API key validated. Upload a document, select a URL, or paste text to run the API.", type = "message", duration = 6)
       }
     } else {
       openai_api_key_valid(FALSE)
@@ -6873,6 +7795,8 @@ server <- function(input, output, session) {
     openai_api_status_ui_app()
   })
   run_counter <- reactiveVal(0L)
+  next_run_api_mode <- reactiveVal(NULL)
+  engine_status <- reactiveVal("No analysis has run yet.")
   auto_file_name <- reactiveVal(NULL)
   last_done <- reactiveVal(NULL)
   processing_now <- reactiveVal(FALSE)
@@ -6891,6 +7815,8 @@ server <- function(input, output, session) {
   # v25: explicit redraw trigger for edited node labels.
   final_node_editor_version <- reactiveVal(0L)
   final_node_editor_status <- reactiveVal("No manual node revision has been applied yet.")
+  lda_topic_label_map <- reactiveVal(NULL)
+  lda_topic_labels_status <- reactiveVal("Run an LDA analysis to edit its topic labels.")
 
   flush_console_app <- function() {
     try(utils::flush.console(), silent = TRUE)
@@ -6935,10 +7861,52 @@ server <- function(input, output, session) {
     invisible(row)
   }
 
+  article_engine_summary_app <- function(out) {
+    statuses <- as.character(out$lda_articles$fetch_status %||% character())
+    api_rows <- sum(grepl("Chinese semantic API", statuses, fixed = TRUE), na.rm = TRUE)
+    paste0("Article LDA: OpenAI API used for ", api_rows, " of ", length(statuses),
+           " row(s); remaining rows used rule-based extraction or were skipped.")
+  }
+
   using_paste <- reactive({
     if (isTRUE(demo_active()) || isTRUE(demo_click_pending())) return(FALSE)
     isTRUE(input$use_paste_input) && nzchar(trimws(input$paste_text_input %||% ""))
   })
+
+  output$citation_sequence_audit <- renderUI({
+    if (!isTRUE(input$check_citation_sequence)) return(NULL)
+    if (!isTRUE(input$use_paste_input) || !nzchar(trimws(input$paste_text_input %||% "")))
+      return(tags$small("Select pasted-text mode and paste a document to check citation order."))
+    audit <- check_pasted_citation_sequence_app(input$paste_text_input)
+    tags$div(
+      style = paste0("margin: 0 0 12px 0; padding: 8px; border-left: 4px solid ",
+                     if (audit$ok) "#2e7d32" else "#b45309", ";"),
+      tags$strong(if (audit$ok) "Citation sequence: OK" else "Citation sequence: issues found"),
+      tags$div(sprintf("%d in-text citation mentions; %d distinct numbers.",
+                       audit$citations, audit$unique_citations)),
+      if (length(audit$issues)) tags$ul(lapply(audit$issues, tags$li))
+    )
+  })
+
+  pasted_sentiment_results <- reactive({
+    shiny::req(isTRUE(input$check_pasted_sentiment))
+    shiny::req(isTRUE(input$use_paste_input))
+    analyze_pasted_sentiment_app(input$paste_text_input)
+  })
+  output$pasted_sentiment_results <- renderDT({
+    shiny::validate(shiny::need(isTRUE(input$check_pasted_sentiment) &&
+                                isTRUE(input$use_paste_input),
+                                "Select pasted-text mode and check Sentiment analysis to see row results."))
+    result <- tryCatch(pasted_sentiment_results(), error = function(e) e)
+    shiny::validate(shiny::need(!inherits(result, "error"),
+                                if (inherits(result, "error")) conditionMessage(result) else ""))
+    DT::datatable(result, options = list(pageLength = 20, scrollX = TRUE), rownames = FALSE)
+  })
+  output$download_pasted_sentiment_csv <- downloadHandler(
+    filename = function() paste0("pasted_sentiment_results_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
+    contentType = "text/csv; charset=utf-8",
+    content = function(file) readr::write_excel_csv(pasted_sentiment_results(), file, na = "")
+  )
 
   using_url <- reactive({
     if (isTRUE(demo_active()) || isTRUE(demo_click_pending())) return(FALSE)
@@ -6947,13 +7915,17 @@ server <- function(input, output, session) {
 
   demo_active <- reactiveVal(FALSE)
   demo_click_pending <- reactiveVal(FALSE)
+  hospital_selection <- reactiveVal(hospital_batch_defaults_app[0, , drop = FALSE])
+  hospital_chinese_selected <- reactiveVal(TRUE)
   # Explicit source lock. This is stronger than relying on checkbox state.
-  # Values: "demo", "url", "paste", "upload".
+  # Values: "demo", "url", "paste", "upload", "pdf_batch", "hospital_websites".
   source_mode_lock <- reactiveVal("upload")
 
   current_source_mode_app <- reactive({
     mode <- source_mode_lock()
     if (isTRUE(demo_active()) || isTRUE(demo_click_pending())) return("demo")
+    if (identical(mode, "pdf_batch")) return("pdf_batch")
+    if (identical(mode, "hospital_websites")) return("hospital_websites")
     if (identical(mode, "url") && isTRUE(input$use_url_input) && nzchar(trimws(input$url_input %||% ""))) return("url")
     if (identical(mode, "paste") && isTRUE(input$use_paste_input) && nzchar(trimws(input$paste_text_input %||% ""))) return("paste")
     if (!is.null(input$file)) return("upload")
@@ -7038,6 +8010,10 @@ server <- function(input, output, session) {
   active_source_label <- reactive({
     if (isTRUE(demo_active()) || isTRUE(demo_click_pending())) {
       paste0("Demo PDF: ", basename(demo_pdf_path()))
+    } else if (identical(current_source_mode_app(), "pdf_batch")) {
+      paste0("PDF/TXT folder: ", trimws(input$pdf_batch_folder %||% ""))
+    } else if (identical(current_source_mode_app(), "hospital_websites")) {
+      paste0("Hospital websites: ", nrow(hospital_selection()), " selected")
     } else if (using_paste()) {
       "Pasted text input"
     } else if (using_url()) {
@@ -7050,7 +8026,9 @@ server <- function(input, output, session) {
   })
 
   uploaded_bundle <- reactive({
-    if (isTRUE(demo_active()) || isTRUE(demo_click_pending()) || using_paste() || using_url()) return(NULL)
+    if (isTRUE(demo_active()) || isTRUE(demo_click_pending()) ||
+        current_source_mode_app() %in% c("pdf_batch", "hospital_websites") ||
+        using_paste() || using_url()) return(NULL)
     req(input$file)
     if (has_nodes_edges_sheets(input$file$datapath, input$file$name)) {
       read_nodes_edges_bundle(input$file$datapath, input$file$name)
@@ -7062,6 +8040,13 @@ server <- function(input, output, session) {
   raw_data <- reactive({
     mode <- current_source_mode_app()
     message("[SOURCE MODE LOCK] raw_data mode = ", mode)
+
+    if (identical(mode, "pdf_batch")) {
+      files <- pdf_batch_files_app(input$pdf_batch_folder)
+      return(data.frame(file = basename(files), pdf_path = files))
+    }
+    if (identical(mode, "hospital_websites"))
+      return(hospital_selection())
 
     if (identical(mode, "demo")) {
       path <- demo_pdf_path()
@@ -7091,18 +8076,62 @@ server <- function(input, output, session) {
     }
 
     req(input$file)
+    upload_issue <- .pdf_text_map_issue_app(input$file$datapath, input$file$name)
+    if (!is.null(upload_issue))
+      shiny::validate(shiny::need(FALSE, upload_issue))
     if (!is.null(uploaded_bundle())) {
       # Direct nodes+edges bundle does not need raw document text.
       data.frame(doc_id = integer(), text = character(), stringsAsFactors = FALSE)
     } else {
-      safe_read_upload(input$file$datapath, input$file$name)
+      if (tolower(tools::file_ext(input$file$name)) %in% c("xls", "xlsx")) {
+        row_limit <- input$excel_row_limit %||% 100
+        shiny::validate(shiny::need(
+          length(row_limit) == 1L && is.finite(row_limit) &&
+            row_limit >= 1 && row_limit <= .Machine$integer.max &&
+            row_limit == floor(row_limit),
+          "Number of rows for computation must be a positive whole number."
+        ))
+        safe_read_upload(input$file$datapath, input$file$name,
+                         max_excel_rows = as.integer(row_limit))
+      } else {
+        safe_read_upload(input$file$datapath, input$file$name)
+      }
     }
+  })
+
+  article_bundle <- reactive({
+    if (current_source_mode_app() != "upload" || !is.null(uploaded_bundle()) ||
+        !isTRUE(.article_bundle_lda_loaded)) return(NULL)
+    req(input$file)
+    if (!tolower(tools::file_ext(input$file$name)) %in% c("xls", "xlsx")) return(NULL)
+    dat <- raw_data()
+    mode <- input$upload_source_mode %||% "pdf_docx"
+    if (identical(mode, "pdf_docx")) {
+      if (!is.null(.article_bundle_column(dat, c("source"))) &&
+          !is.null(.article_bundle_column(dat, c("target")))) dat else NULL
+    } else select_excel_article_source_app(dat, mode)
+  })
+
+  keyword_matrix <- reactive({
+    if (current_source_mode_app() != "upload" || !is.null(uploaded_bundle())) return(NULL)
+    req(input$file)
+    dat <- raw_data()
+    if (is_chinese_keyword_matrix_app(dat, input$file$name)) dat else NULL
   })
 
   observeEvent(input$file, {
     demo_active(FALSE)
     demo_click_pending(FALSE)
     source_mode_lock("upload")
+    upload_issue <- .pdf_text_map_issue_app(input$file$datapath, input$file$name)
+    if (!is.null(upload_issue)) {
+      last_done(paste0("<b>PDF skipped.</b> ", htmltools::htmlEscape(upload_issue),
+                       " The app is ready for another upload."))
+      showNotification(upload_issue, type = "error", duration = 12)
+      return(invisible(NULL))
+    }
+    if (tolower(tools::file_ext(input$file$name)) %in% c("pdf", "docx"))
+      updateSelectInput(session, "upload_source_mode", selected = "pdf_docx")
   }, ignoreInit = TRUE)
 
   observeEvent(input$use_paste_input, {
@@ -7188,20 +8217,75 @@ server <- function(input, output, session) {
     }, once = TRUE)
   }, ignoreInit = TRUE)
 
+  observeEvent(input$run_pdf_batch, {
+    files <- tryCatch(pdf_batch_files_app(input$pdf_batch_folder), error = function(e) e)
+    if (inherits(files, "error")) {
+      showNotification(conditionMessage(files), type = "error", duration = 8)
+      last_done(paste0("<b>PDF/TXT batch failed.</b> ",
+                       htmltools::htmlEscape(conditionMessage(files))))
+      return(invisible(NULL))
+    }
+    demo_active(FALSE)
+    demo_click_pending(FALSE)
+    source_mode_lock("pdf_batch")
+    updateCheckboxInput(session, "use_paste_input", value = FALSE)
+    updateCheckboxInput(session, "use_url_input", value = FALSE)
+    processing_now(TRUE)
+    processing_log(tibble(time = character(), status = character(), step = character(),
+                          elapsed_sec = numeric(), n = character(), details = character(), preview = character()))
+    last_done(paste0("<b>PDF/TXT batch started.</b> Reading ", length(files),
+                     " files in filename order from <code>",
+                     htmltools::htmlEscape(input$pdf_batch_folder), "</code>."))
+    session$onFlushed(function() {
+      source_mode_lock("pdf_batch")
+      run_counter(isolate(run_counter()) + 1L)
+    }, once = TRUE)
+  }, ignoreInit = TRUE)
+
+  observeEvent(input$run_hospital_websites, {
+    sites <- tryCatch(parse_hospital_websites_input_app(input$hospital_websites),
+                      error = function(e) e)
+    if (inherits(sites, "error")) {
+      showNotification(conditionMessage(sites), type = "error", duration = 8)
+      return(invisible(NULL))
+    }
+    hospital_selection(sites)
+    hospital_chinese_selected(isTRUE(input$hospital_chinese_mode))
+    demo_active(FALSE)
+    demo_click_pending(FALSE)
+    source_mode_lock("hospital_websites")
+    updateCheckboxInput(session, "use_paste_input", value = FALSE)
+    updateCheckboxInput(session, "use_url_input", value = FALSE)
+    processing_now(TRUE)
+    processing_log(tibble(time = character(), status = character(), step = character(),
+                          elapsed_sec = numeric(), n = character(), details = character(), preview = character()))
+    last_done(paste0("<b>Website batch started.</b> Reading ", nrow(sites),
+                     " selected hospital websites."))
+    session$onFlushed(function() {
+      source_mode_lock("hospital_websites")
+      run_counter(isolate(run_counter()) + 1L)
+    }, once = TRUE)
+  }, ignoreInit = TRUE)
+
   # Auto-run only after the file is uploaded AND the text-column input exists.
   # First show the visible scale bar, then start analysis after the UI flushes.
   observe({
     if (identical(current_source_mode_app(), "demo")) return(invisible(NULL))
+    if (current_source_mode_app() %in% c("pdf_batch", "hospital_websites"))
+      return(invisible(NULL))
     if (using_paste()) {
       req(nzchar(trimws(input$paste_text_input %||% "")))
     } else if (using_url()) {
       req(nzchar(trimws(input$url_input %||% "")))
     } else {
       req(input$file)
+      if (!is.null(.pdf_text_map_issue_app(input$file$datapath, input$file$name)))
+        return(invisible(NULL))
     }
-    is_bundle <- !is.null(uploaded_bundle())
+    is_bundle <- !is.null(uploaded_bundle()) || !is.null(article_bundle()) ||
+      !is.null(keyword_matrix())
     if (!is_bundle) req(input$text_col)
-    key <- paste(active_source_label(), if (is_bundle) "nodes_edges_bundle" else input$text_col, if (is_bundle) "" else (input$doc_col %||% ""), sep = "||")
+    key <- paste(active_source_label(), if (!is.null(uploaded_bundle())) "nodes_edges_bundle" else if (!is.null(article_bundle())) "article_lda_bundle" else if (!is.null(keyword_matrix())) "chinese_keyword_matrix" else input$text_col, if (is_bundle) "" else (input$doc_col %||% ""), input$upload_source_mode %||% "", sep = "||")
     if (!identical(auto_file_name(), key)) {
       auto_file_name(key)
       processing_now(TRUE)
@@ -7220,12 +8304,35 @@ server <- function(input, output, session) {
     mode0 <- current_source_mode_app()
     if (identical(mode0, "demo")) {
       req(file.exists(demo_pdf_path()))
+    } else if (identical(mode0, "pdf_batch")) {
+      files <- tryCatch(pdf_batch_files_app(input$pdf_batch_folder), error = function(e) e)
+      if (inherits(files, "error")) {
+        showNotification(conditionMessage(files), type = "error", duration = 8)
+        return(invisible(NULL))
+      }
+    } else if (identical(mode0, "hospital_websites")) {
+      req(nrow(hospital_selection()) >= 3L)
     } else if (identical(mode0, "paste")) {
       req(nzchar(trimws(input$paste_text_input %||% "")))
     } else if (identical(mode0, "url")) {
       req(nzchar(trimws(input$url_input %||% "")))
     } else {
       req(input$file)
+      upload_issue <- .pdf_text_map_issue_app(input$file$datapath, input$file$name)
+      if (!is.null(upload_issue)) {
+        last_done(paste0("<b>PDF skipped.</b> ", htmltools::htmlEscape(upload_issue),
+                         " The app is ready for another upload."))
+        showNotification(upload_issue, type = "error", duration = 12)
+        return(invisible(NULL))
+      }
+      if (tolower(tools::file_ext(input$file$name)) %in% c("xls", "xlsx") &&
+          identical(input$upload_source_mode %||% "pdf_docx", "pdf_docx") &&
+          is.null(uploaded_bundle()) && is.null(article_bundle())) {
+        msg <- "Select an Excel source below Upload data file before running this workbook."
+        showNotification(msg, type = "error", duration = 8)
+        last_done(paste0("<b>Input selection needed.</b> ", msg))
+        return(invisible(NULL))
+      }
     }
     processing_now(TRUE)
     processing_log(tibble(time = character(), status = character(), step = character(), elapsed_sec = numeric(), n = character(), details = character(), preview = character()))
@@ -7239,8 +8346,20 @@ server <- function(input, output, session) {
 
   output$text_col_ui <- renderUI({
     req(raw_data())
-    if (!is.null(uploaded_bundle())) {
+    if (identical(current_source_mode_app(), "pdf_batch")) {
+      div(class = "run-help", HTML("<b>PDF/TXT batch mode:</b> one PDF or TXT file per LDA article. Files are read sequentially. Unreadable or empty files are skipped; the article table shows each reason. Chinese document mode uses the selected Chinese API or rule-based extractor; English-only files remain unclassified."))
+    } else if (identical(current_source_mode_app(), "hospital_websites")) {
+      div(class = "run-help", HTML("<b>Hospital website batch:</b> one selected website per LDA article row. Unreachable or text-poor sites remain unclassified; read the article table for each reason."))
+    } else if (!is.null(uploaded_bundle())) {
       div(class = "run-help", HTML("<b>Detected upload mode:</b> nodes+edges XLSX bundle. The app will draw visuals directly from the uploaded <code>nodes</code>, <code>edges</code>, and optional <code>sil_df</code> sheets."))
+    } else if (!is.null(article_bundle())) {
+      div(class = "run-help", HTML("<b>Detected upload mode:</b> Excel article bundle. Each row is one article. LDA uses within-article phrase counts and selects 20–23 graphical phrase nodes by total phrase frequency. Each nodes$value uses its citation total where available, otherwise its total phrase frequency. No FLCA clustering is used."))
+    } else if (!is.null(keyword_matrix())) {
+      div(class = "run-help", HTML("<b>Detected upload mode:</b> Chinese keyword CSV matrix for LDA. Each row is one article keyword set. All <code>item1</code>…<code>itemN</code> cells are used; empty and <code>NA</code> cells are ignored. LDA topic frequency counts all rows."))
+    } else if (identical(current_source_mode_app(), "upload") &&
+               !is.null(input$file) &&
+               tolower(tools::file_ext(input$file$name)) %in% c("xls", "xlsx")) {
+      div(class = "run-help", HTML("<b>Select Excel source above:</b> choose DOI Link, Abstract &amp; Article Title, Author Keywords, or Keywords Plus before running LDA."))
     } else {
       cols <- names(raw_data())
       if ("text" %in% cols) {
@@ -7253,7 +8372,11 @@ server <- function(input, output, session) {
 
   output$doc_col_ui <- renderUI({
     req(raw_data())
-    if (!is.null(uploaded_bundle())) {
+    if (current_source_mode_app() %in% c("pdf_batch", "hospital_websites") ||
+        !is.null(uploaded_bundle()) || !is.null(article_bundle()) ||
+        (identical(current_source_mode_app(), "upload") && !is.null(input$file) &&
+           tolower(tools::file_ext(input$file$name)) %in% c("xls", "xlsx")) ||
+        !is.null(keyword_matrix())) {
       return(NULL)
     }
     cols <- c("", names(raw_data()))
@@ -7269,6 +8392,16 @@ server <- function(input, output, session) {
   output$run_status <- renderText({
     if (isTRUE(demo_active())) {
       return(paste0("Status: demo mode active. Using ", basename(demo_pdf_path()), ". Click Run / re-run analysis to rebuild, or upload a file to leave demo mode."))
+    }
+    if (identical(current_source_mode_app(), "pdf_batch")) {
+      if (isTRUE(processing_now())) return("Status: processing PDF/TXT folder batch row by row...")
+      return(paste0("Status: PDF/TXT folder batch mode. ", input$pdf_batch_folder,
+                    ". Click Run PDF/TXT folder batch or Run / re-run analysis to rebuild."))
+    }
+    if (identical(current_source_mode_app(), "hospital_websites")) {
+      if (isTRUE(processing_now())) return("Status: reading hospital websites one by one...")
+      return(paste0("Status: ", nrow(hospital_selection()),
+                    " hospital websites selected. Click Run hospital website batch to change the selection, or Run / re-run analysis to rebuild."))
     }
     if (!using_paste() && !using_url() && is.null(input$file)) {
       return("Status: No input selected. Upload a file, paste text and check pasted-text mode, click Run Demo, or check Analyze URL link. For Chinese manuscripts, also check Chinese document mode.")
@@ -7286,6 +8419,12 @@ server <- function(input, output, session) {
       "Status: ready. Analysis run counter = ", run_counter(),
       ". The app waits after upload; click Run / re-run analysis to start or rebuild."
     )
+  })
+
+  output$engine_status <- renderText({
+    paste0("Requested mode: ", input$api_extract_mode %||% "specter2",
+           " | Input source: ", current_source_mode_app(),
+           "\nActual engine: ", engine_status())
   })
 
   output$done_status <- renderUI({
@@ -7311,7 +8450,13 @@ server <- function(input, output, session) {
   })
 
   analysis_base <- eventReactive(run_counter(), {
-    if (isTRUE(demo_active())) {
+    api_mode_for_run <- isolate(next_run_api_mode()) %||% (input$api_extract_mode %||% "specter2")
+    next_run_api_mode(NULL)
+    if (identical(current_source_mode_app(), "pdf_batch")) {
+      req(nzchar(trimws(input$pdf_batch_folder %||% "")))
+    } else if (identical(current_source_mode_app(), "hospital_websites")) {
+      req(nrow(hospital_selection()) >= 3L)
+    } else if (isTRUE(demo_active())) {
       req(file.exists(demo_pdf_path()))
     } else if (using_paste()) {
       req(nzchar(trimws(input$paste_text_input %||% "")))
@@ -7323,10 +8468,159 @@ server <- function(input, output, session) {
     analysis_start_time <- Sys.time()
     processing_log(tibble(time = character(), status = character(), step = character(), elapsed_sec = numeric(), n = character(), details = character(), preview = character()))
     log_pipeline_step("0. Start", details = paste0("source=", current_source_mode_app(), "; input=", active_source_label()), start_time = analysis_start_time)
+    engine_status("Running; extraction engine is being determined.")
+    log_pipeline_step("0. Requested extraction mode", status = "START",
+                      details = paste0("requested=", api_mode_for_run,
+                                       "; source=", current_source_mode_app(),
+                                       "; Chinese document mode=", isTRUE(input$chinese_doc_mode)),
+                      start_time = analysis_start_time)
     tryCatch({
       withProgress(message = "Processing document", value = 0, {
         isolate({
-          if (!is.null(uploaded_bundle())) {
+          uploaded_reference_txt <- identical(current_source_mode_app(), "upload") &&
+            !is.null(input$file) &&
+            identical(tolower(tools::file_ext(input$file$name)), "txt")
+          if (isTRUE(input$paste_references_only) &&
+              (using_paste() || uploaded_reference_txt)) {
+            engine_status("AMA/PubMed author-journal reference parser; OpenAI API phrase extraction skipped.")
+            log_pipeline_step("1a. Actual extraction engine", details = engine_status(), start_time = analysis_start_time)
+            incProgress(0.15, detail = "Parsing references into author–journal pairs...")
+            reference_text <- if (using_paste()) input$paste_text_input else
+              paste(readLines(input$file$datapath, warn = FALSE, encoding = "UTF-8"),
+                    collapse = "\n")
+            ref_data <- parse_ama_references_coword_app(
+              reference_text, top_n = input$top_n %||% 20L)
+            log_pipeline_step(paste("1.", ref_data$input_format), status = "END",
+                              n = c(references = ref_data$total_references,
+                                    parsed = ref_data$parsed_references,
+                                    pairs = nrow(ref_data$pairs), nodes = nrow(ref_data$nodes)),
+                              details = "Each parsed author–journal pair contributes one co-occurrence.",
+                              start_time = analysis_start_time)
+            reference_mode <- if (using_paste()) "pasted_ama_references_coword" else
+              "uploaded_pubmed_references_coword"
+            out <- build_analysis_from_nodes_edges_direct_app(
+              ref_data$nodes, ref_data$edges,
+              source_mode = reference_mode,
+              processing_log_tbl = processing_log())
+            out$reference_pairs <- ref_data$pairs
+            out$reference_node_values <- stats::setNames(ref_data$nodes$value, ref_data$nodes$name)
+            out$reference_node_value2 <- stats::setNames(ref_data$nodes$value2, ref_data$nodes$name)
+            out$source_mode <- reference_mode
+            out$extraction_log$value[out$extraction_log$item == "language_mode"] <-
+              paste(ref_data$input_format, "author–journal co-occurrence")
+            processing_now(FALSE)
+            last_done(paste0("<b>", ref_data$input_format, " references analyzed.</b> ",
+                             ref_data$parsed_references, " of ", ref_data$total_references,
+                             " references parsed, ",
+                             nrow(ref_data$pairs), " author–journal occurrences, and ",
+                             nrow(out$selected), " plotted nodes."))
+            updateTabsetPanel(session, "main_tabs", selected = "Reference co-word")
+            return(out)
+          } else if (identical(current_source_mode_app(), "hospital_websites")) {
+            if (!isTRUE(.article_bundle_lda_loaded))
+              stop("Website batch LDA helper could not be loaded.")
+            sites <- hospital_selection()
+            batch <- data.frame(Title = sites$hospital, DOI.Link = sites$url,
+                                stringsAsFactors = FALSE)
+            incProgress(0.10, detail = sprintf("Reading %d hospital websites", nrow(sites)))
+            out <- build_article_bundle_analysis_app(
+              batch, top_n = as.integer(input$top_n %||% 20L),
+              dendrogram_nodes = as.integer(input$hospital_lda_nodes %||% 20L),
+              min_edge_docs = as.integer(input$min_edge_docs %||% 1L),
+              processing_log_tbl = processing_log(),
+              chinese_mode = isTRUE(hospital_chinese_selected()),
+              chinese_api_mode = input$api_extract_mode %||% "tfidf_only",
+              manual_chinese_keywords = character(),
+              input_mode = "website_batch",
+              progress = function(row, total, phase, status) {
+                detail <- if (identical(phase, "model")) status else
+                  sprintf("Website %d/%d %s: %s", row, total,
+                          if (identical(phase, "start")) "in progress" else "completed", status)
+                if (identical(phase, "complete")) {
+                  incProgress(0.60 / total, detail = detail)
+                  log_pipeline_step(paste0("Hospital website ", row), status = "END",
+                                    n = c(row = row, total = total), details = status,
+                                    start_time = analysis_start_time)
+                } else setProgress(detail = detail)
+              })
+            out$lda_articles$region <- sites$region
+            engine_status(article_engine_summary_app(out))
+            log_pipeline_step("1a. Actual extraction engine", details = engine_status(), start_time = analysis_start_time)
+            out$source_mode <- "hospital_websites"
+            out$extraction_log$value[out$extraction_log$item == "source_mode"] <- "hospital_website_batch_lda"
+            out$final_report$value[out$final_report$item == "source_mode"] <- "hospital_website_batch_lda"
+            out$processing_log <- processing_log()
+            assigned <- sum(!is.na(out$lda_articles$topic))
+            failed_names <- out$lda_articles$title[is.na(out$lda_articles$topic)]
+            failed_note <- if (length(failed_names)) paste0(
+              " Unclassified websites: ",
+              paste(htmltools::htmlEscape(failed_names), collapse = "; "), ".") else ""
+            incProgress(0.30, detail = "Hospital website topics and plots are ready")
+            processing_now(FALSE)
+            last_done(paste0("<b>Website analysis complete.</b> Checked ", nrow(sites),
+                             " websites; assigned ", assigned, " to ", nrow(out$lda_topics),
+                             " LDA topics; ", nrow(sites) - assigned,
+                             " unclassified.", failed_note,
+                             " See the failed websites table for each reason."))
+            updateTabsetPanel(session, "main_tabs", selected = "LDA topics")
+            out
+          } else if (identical(current_source_mode_app(), "pdf_batch")) {
+            if (!isTRUE(.article_bundle_lda_loaded))
+              stop("PDF/TXT batch LDA helper could not be loaded.")
+            files <- pdf_batch_files_app(input$pdf_batch_folder)
+            batch <- data.frame(Title = basename(files), Input.Path = files,
+                                stringsAsFactors = FALSE)
+            batch_chinese_mode <- isTRUE(input$chinese_doc_mode)
+            batch_api_mode <- input$api_extract_mode %||% "tfidf_only"
+            batch_manual_zh <- if (batch_chinese_mode)
+              parse_manual_author_keywords_zh_app(input$manual_author_keywords %||% "") else character()
+            log_pipeline_step("0. PDF/TXT folder batch", n = length(files),
+                              details = paste("Sequential PDF/TXT extraction from", input$pdf_batch_folder,
+                                              "; Chinese mode =", batch_chinese_mode,
+                                              "; API mode =", batch_api_mode),
+                              start_time = analysis_start_time)
+            incProgress(0.10, detail = sprintf("Found %d PDF/TXT files", length(files)))
+            out <- build_article_bundle_analysis_app(
+              batch, top_n = as.integer(input$top_n %||% 20L),
+              min_edge_docs = as.integer(input$min_edge_docs %||% 1L),
+              processing_log_tbl = processing_log(),
+              chinese_mode = batch_chinese_mode,
+              chinese_api_mode = batch_api_mode,
+              manual_chinese_keywords = batch_manual_zh,
+              progress = function(row, total, phase, status) {
+                detail <- if (identical(phase, "model")) status else
+                  sprintf("File %d/%d %s: %s", row, total,
+                          if (identical(phase, "start")) "in progress" else "completed", status)
+                if (identical(phase, "complete")) {
+                  incProgress(0.60 / total, detail = detail)
+                  log_pipeline_step(paste0("File row ", row), status = "END",
+                                    n = c(row = row, total = total), details = status,
+                                    start_time = analysis_start_time)
+                } else setProgress(detail = detail)
+              })
+            out$extraction_log$value[out$extraction_log$item == "source_mode"] <- "pdf_folder_batch_lda"
+            engine_status(article_engine_summary_app(out))
+            log_pipeline_step("1a. Actual extraction engine", details = engine_status(), start_time = analysis_start_time)
+            out$final_report$value[out$final_report$item == "source_mode"] <- "pdf_folder_batch_lda"
+            out$processing_log <- processing_log()
+            skipped_file <- grepl("^(PDF|TXT) failed:|^(PDF|TXT) returned no article text",
+                                  out$lda_articles$fetch_status)
+            skipped_n <- sum(skipped_file)
+            incProgress(0.30, detail = "PDF/TXT batch LDA topics and plots are ready")
+            processing_now(FALSE)
+            last_done(paste0("<b>Processing complete.</b> Checked ", length(files),
+                             " PDF/TXT files from <code>",
+                             htmltools::htmlEscape(input$pdf_batch_folder),
+                             "</code>; skipped ", skipped_n,
+                             " unreadable or empty file(s); assigned ",
+                             sum(!is.na(out$lda_articles$topic)),
+                             " to ", nrow(out$lda_topics),
+                             " LDA topics. See the article table for each skipped file and its reason."))
+            updateTabsetPanel(session, "main_tabs", selected = "LDA topics")
+            out
+          } else if (!is.null(uploaded_bundle())) {
+            engine_status("Uploaded nodes/edges workbook; phrase extraction skipped.")
+            log_pipeline_step("1a. Actual extraction engine", details = engine_status(), start_time = analysis_start_time)
             incProgress(0.25, detail = "Detected nodes+edges XLSX bundle...")
             log_pipeline_step("0. Nodes+edges bundle", details = "Detected XLSX nodes/edges bundle; phrase extraction is skipped.", start_time = analysis_start_time)
             out <- build_analysis_from_nodes_edges_bundle(uploaded_bundle(), top_n = as.integer(input$top_n %||% 20L))
@@ -7342,6 +8636,84 @@ server <- function(input, output, session) {
             updateTabsetPanel(session, "main_tabs", selected = "Network")
             incProgress(0.10, detail = "Finished.")
             out
+          } else if (!is.null(keyword_matrix())) {
+            engine_status("Chinese keyword-matrix LDA; OpenAI API not used.")
+            log_pipeline_step("1a. Actual extraction engine", details = engine_status(), start_time = analysis_start_time)
+            incProgress(0.10, detail = "Preparing Chinese keyword rows for LDA...")
+            log_pipeline_step("0. Chinese keyword matrix", n = nrow(keyword_matrix()),
+                              details = "Rows are keyword sets; NA cells are ignored; LDA assigns topics.",
+                              start_time = analysis_start_time)
+            out <- build_article_bundle_analysis_app(
+              keyword_matrix(), top_n = as.integer(input$top_n %||% 20L),
+              min_edge_docs = as.integer(input$min_edge_docs %||% 1L),
+              processing_log_tbl = processing_log(),
+              progress = function(row, total, phase, status) {
+                detail <- if (identical(phase, "model")) status else
+                  sprintf("Row %d/%d %s: %s", row, total,
+                          if (identical(phase, "start")) "in progress" else "completed", status)
+                if (identical(phase, "complete")) {
+                  incProgress(0.55 / total, detail = detail)
+                  log_pipeline_step(paste0("Keyword row ", row), status = "END",
+                                    n = c(row = row, total = total), details = status,
+                                    start_time = analysis_start_time)
+                } else setProgress(detail = detail)
+              })
+            log_pipeline_step("4. Chinese keyword LDA ready", status = "END",
+                              n = c(rows = nrow(keyword_matrix()),
+                                    topics = nrow(out$lda_topics), nodes = nrow(out$selected)),
+                              details = "LDA topic assignments and phrase plots are ready.",
+                              start_time = analysis_start_time)
+            out$processing_log <- processing_log()
+            incProgress(0.25, detail = "Chinese keyword LDA topics and plots are ready...")
+            processing_now(FALSE)
+            last_done(paste0("<b>Processing complete.</b> Read ", nrow(keyword_matrix()),
+                             " Chinese keyword rows, ignored empty/NA cells, and assigned ",
+                             nrow(out$lda_topics), " LDA topics. ", nrow(out$selected),
+                             " keyword nodes and topic frequency for all rows are ready."))
+            updateTabsetPanel(session, "main_tabs", selected = "LDA topics")
+            out
+          } else if (!is.null(article_bundle())) {
+            incProgress(0.10, detail = "Preparing Excel article rows...")
+            log_pipeline_step("0. Article bundle", n = nrow(article_bundle()),
+                              details = paste("One spreadsheet row per LDA document; selected source =",
+                                              input$upload_source_mode %||% "pdf_docx"),
+                              start_time = analysis_start_time)
+            out <- build_article_bundle_analysis_app(
+              article_bundle(), top_n = as.integer(input$top_n %||% 20L),
+              min_edge_docs = as.integer(input$min_edge_docs %||% 1L),
+              processing_log_tbl = processing_log(),
+              chinese_mode = isTRUE(input$chinese_doc_mode),
+              chinese_api_mode = input$api_extract_mode %||% "tfidf_only",
+              manual_chinese_keywords = if (isTRUE(input$chinese_doc_mode))
+                parse_manual_author_keywords_zh_app(input$manual_author_keywords %||% "") else character(),
+              input_mode = input$upload_source_mode %||% "pdf_docx",
+              progress = function(row, total, phase, status) {
+                detail <- if (identical(phase, "model")) status else
+                  sprintf("Row %d/%d %s: %s", row, total,
+                          if (identical(phase, "start")) "in progress" else "completed", status)
+                if (identical(phase, "complete")) {
+                  incProgress(0.55 / total, detail = detail)
+                  log_pipeline_step(paste0("Article row ", row), status = "END",
+                                    n = c(row = row, total = total), details = status,
+                                    start_time = analysis_start_time)
+                } else
+                  setProgress(detail = detail)
+              })
+            engine_status(article_engine_summary_app(out))
+            log_pipeline_step("1a. Actual extraction engine", details = engine_status(), start_time = analysis_start_time)
+            out$processing_log <- processing_log()
+            incProgress(0.25, detail = "LDA topics and graphical views are ready...")
+            processing_now(FALSE)
+            last_done(paste0("<b>Processing complete.</b> LDA grouped ",
+                             nrow(out$lda_articles), " articles into ", nrow(out$lda_topics),
+                             " topics and selected ", nrow(out$selected),
+                             " phrase nodes. Theme, Network, phrase Dendrogram, SSplot, AAC, Kano, Sankey, and Chord are ready. ",
+                             "The LDA topics tab also shows the article dendrogram."))
+            updateTabsetPanel(session, "main_tabs", selected = "LDA topics")
+            out
+          } else if (identical(current_source_mode_app(), "upload") &&
+                     tolower(tools::file_ext(input$file$name)) %in% c("xls", "xlsx")) {
+            stop("Select an Excel source below Upload data file before running this workbook.")
           } else {
             incProgress(0.05, detail = "Preparing document units...")
             chosen_text_col <- if (!is.null(input$text_col) && nzchar(input$text_col)) input$text_col else names(raw_data())[1]
@@ -7351,6 +8723,19 @@ server <- function(input, output, session) {
               text_col = chosen_text_col,
               doc_col = chosen_doc_col
             )
+            source_ext <- if (!is.null(input$file))
+              tolower(tools::file_ext(input$file$name)) else ""
+            if (using_paste() || using_url() || isTRUE(demo_active()) ||
+                source_ext %in% c("pdf", "docx", "txt")) {
+              rows_before_sections <- nrow(docs_tbl)
+              docs_tbl <- select_manuscript_sections_app(docs_tbl)
+              if (!nrow(docs_tbl))
+                stop("No title, abstract, keywords, or manuscript body remained after section filtering.")
+              log_pipeline_step("0. Manuscript sections", n = c(before = rows_before_sections,
+                                                               kept = nrow(docs_tbl)),
+                                details = "Kept title, abstract/keywords, and manuscript body; stopped before references and author biographies.",
+                                start_time = analysis_start_time)
+            }
             docs_tbl_raw_for_author_kw <- docs_tbl
             log_pipeline_step("0. Prepared document units", n = nrow(docs_tbl), details = paste0("text_col=", chosen_text_col, "; doc_col=", chosen_doc_col %||% "<none>"), preview = head(docs_tbl$text, 3), start_time = analysis_start_time)
 
@@ -7386,16 +8771,94 @@ server <- function(input, output, session) {
             # ChatGPT-like nodes/edges. Otherwise fall back to zh_tail_keyword_engine.R.
             if (isTRUE(input$chinese_doc_mode)) {
 
-              # FORCE Chinese mode to direct-safe extraction only.
-              # This bypasses the old primary Chinese pipeline and the Chinese API branch,
-              # preventing recurrent "引數長度不同" from unequal-length intermediate tables.
+              api_mode_zh <- api_mode_for_run
+              should_try_zh_api <- api_mode_zh %in% c("api_first", "api_only") ||
+                (identical(api_mode_zh, "auto") && openai_api_key_available_app())
+              manual_author_keywords_zh <- parse_manual_author_keywords_zh_app(input$manual_author_keywords %||% "")
+              if (isTRUE(should_try_zh_api)) {
+                incProgress(0.20, detail = "Calling OpenAI for Chinese semantic phrases...")
+                log_pipeline_step(
+                  "1. Chinese semantic API extraction", status = "START",
+                  n = c(docs = nrow(docs_tbl), chars = sum(nchar(docs_tbl$text), na.rm = TRUE)),
+                  details = paste0("mode=", api_mode_zh, "; model=", Sys.getenv("OPENAI_MODEL", unset = "gpt-4o-mini")),
+                  start_time = analysis_start_time
+                )
+                api_obj <- tryCatch(
+                  openai_extract_chinese_nodes_edges_app(
+                    docs_tbl = docs_tbl,
+                    top_n = as.integer(input$top_n %||% 20L),
+                    manual_keywords = manual_author_keywords_zh
+                  ),
+                  error = function(e) e
+                )
+                if (!inherits(api_obj, "error")) {
+                  unsupported_terms <- attr(api_obj, "unsupported_terms_removed") %||% character(0)
+                  log_pipeline_step(
+                    "2. Manuscript evidence check",
+                    status = if (length(unsupported_terms)) "WARN" else "END",
+                    n = c(kept = nrow(api_obj$nodes), unsupported_removed = length(unsupported_terms)),
+                    details = "Only exact manuscript phrases or explicitly forced manual keywords are retained; counts and co-occurrence are computed from manuscript text.",
+                    preview = unsupported_terms,
+                    start_time = analysis_start_time
+                  )
+                  out <- tryCatch(
+                    build_analysis_from_nodes_edges_direct_app(
+                      nodes_df = api_obj$nodes,
+                      edges_df = api_obj$edges,
+                      source_mode = "openai_chinese_semantic_nodes_edges",
+                      processing_log_tbl = processing_log()
+                    ),
+                    error = function(e) e
+                  )
+                  if (!inherits(out, "error") && nrow(out$selected %||% data.frame())) {
+                    out$source_mode <- "openai_chinese_semantic_nodes_edges"
+                    out$final_report <- dplyr::bind_rows(
+                      out$final_report %||% tibble::tibble(),
+                      tibble::tibble(item = c("api_extract_mode", "api_attempted", "api_used", "actual_engine_applied"),
+                                     value = c(api_mode_zh, "TRUE", "TRUE", "openai_chinese_semantic_api"))
+                    )
+                    engine_status(paste0("openai_chinese_semantic_api (used): ",
+                                         nrow(out$selected), " final nodes from ", nrow(api_obj$nodes), " API nodes."))
+                    log_pipeline_step(
+                      "1a. Actual extraction engine", status = "END",
+                      n = c(api_nodes = nrow(api_obj$nodes), final_nodes = nrow(out$selected),
+                            final_edges = nrow(out$edges)),
+                      details = paste0("engine=openai_chinese_semantic_api; api_attempted=TRUE; api_used=TRUE; mode=", api_mode_zh),
+                      preview = out$selected$term,
+                      start_time = analysis_start_time
+                    )
+                    out$processing_log <- processing_log()
+                    processing_now(FALSE)
+                    last_done(paste0("<b>Processing complete with OpenAI API.</b> ",
+                                     nrow(out$selected), " Chinese semantic phrase(s) and ",
+                                     nrow(out$edges), " edge(s) are ready."))
+                    updateTabsetPanel(session, "main_tabs", selected = "Network")
+                    incProgress(0.75, detail = "Chinese OpenAI semantic analysis complete.")
+                    return(out)
+                  }
+                  api_obj <- if (inherits(out, "error")) out else
+                    simpleError("The Chinese API returned no usable final nodes.")
+                }
+                log_pipeline_step(
+                  "1. Chinese semantic API extraction", status = "ERROR",
+                  details = conditionMessage(api_obj), start_time = analysis_start_time
+                )
+                if (identical(api_mode_zh, "api_only"))
+                  stop(paste0("Chinese API-only extraction failed: ", conditionMessage(api_obj)), call. = FALSE)
+              }
+
+              engine_status("Chinese direct-safe rule-based extraction; OpenAI API not used.")
+              log_pipeline_step("1a. Actual extraction engine", details = engine_status(), start_time = analysis_start_time)
+
+              # The direct-safe path handles ESSPE/SPECTER2 mode and API-first failure.
               incProgress(0.20, detail = "Chinese direct-safe mode: stripping tables and extracting phrases...")
               manual_author_keywords_zh <- parse_manual_author_keywords_zh_app(input$manual_author_keywords %||% "")
               log_pipeline_step(
                 "1. Chinese direct-safe extraction",
                 status = "START",
                 n = c(docs = nrow(docs_tbl), chars = sum(nchar(docs_tbl$text), na.rm = TRUE), manual_zh_keywords = length(manual_author_keywords_zh)),
-                details = "Chinese document mode is checked; table-like content is stripped; API and old primary Chinese pipeline are bypassed.",
+                details = paste0("Chinese direct-safe path; API attempted=", should_try_zh_api,
+                                 "; mode=", api_mode_zh, "; table-like content is stripped."),
                 preview = manual_author_keywords_zh,
                 start_time = analysis_start_time
               )
@@ -7404,7 +8867,7 @@ server <- function(input, output, session) {
                 author_keywords_manual = manual_author_keywords_zh,
                 top_n = as.integer(input$top_n %||% 20L),
                 processing_log_tbl = processing_log(),
-                reason = "Chinese direct-safe forced; API and old primary pipeline bypassed; table content stripped"
+                reason = "Chinese direct-safe selected or API-first fallback; table content stripped"
               )
               out <- .strict_v4_sanitize_analysis_app(out)
               log_pipeline_step(
@@ -7556,18 +9019,22 @@ server <- function(input, output, session) {
             )
             extraction_choice <- resolve_api_tf_idf_doc_terms_app(
               docs_tbl,
-              api_mode = input$api_extract_mode %||% "auto",
+              api_mode = api_mode_for_run,
               tfidf_mode = input$extract_mode,
               top_n = as.integer(input$top_n %||% 20L),
               author_keywords = author_keywords
             )
             extraction_engine_used <- extraction_choice$engine_used
+            engine_status(paste0(extraction_engine_used,
+                                 if (isTRUE(extraction_choice$api_used)) " (OpenAI API used)" else " (OpenAI API not used)"))
             api_mode_used <- extraction_choice$api_mode
             api_key_available <- extraction_choice$api_available
             api_attempted <- extraction_choice$api_attempted
             api_used <- extraction_choice$api_used
             api_error <- extraction_choice$api_error
             extracted_step1 <- extraction_choice$doc_terms
+            raw_api_terms <- if (isTRUE(api_used))
+              unique(normalize_author_keyword_for_tail_app(extracted_step1$term)) else character(0)
             professional_expansion_step1 <- expand_professional_singles_using_docs_app(
               docs_tbl,
               extracted_step1,
@@ -7768,6 +9235,23 @@ server <- function(input, output, session) {
               )
             }
 
+            if (isTRUE(api_used)) {
+              retained_api_terms <- intersect(raw_api_terms, selected$term)
+              added_final_terms <- setdiff(selected$term, raw_api_terms)
+              log_pipeline_step(
+                "4. OpenAI API term retention",
+                n = c(api_candidates = length(raw_api_terms),
+                      retained_in_final = length(retained_api_terms),
+                      final_from_other_steps = length(added_final_terms)),
+                details = "Final Top-N also applies document filters, author-keyword injection, scoring, and FLCA.",
+                preview = retained_api_terms,
+                start_time = analysis_start_time
+              )
+              engine_status(paste0("openai_api (used): ", length(retained_api_terms),
+                                   "/", length(raw_api_terms), " API terms retained in final nodes; ",
+                                   length(added_final_terms), " final term(s) added by later steps."))
+            }
+
             incProgress(0.10, detail = "Building leader-follower topic network...")
             g_edges <- edges |>
               transmute(from = term1, to = term2, weight = WCD, edge_type = edge_type)
@@ -7807,6 +9291,8 @@ server <- function(input, output, session) {
               bind_rows(tibble(item = "api_key_available", value = as.character(api_key_available))) |>
               bind_rows(tibble(item = "api_attempted", value = as.character(api_attempted))) |>
               bind_rows(tibble(item = "api_used", value = as.character(api_used))) |>
+              bind_rows(tibble(item = "api_candidates", value = as.character(length(raw_api_terms)))) |>
+              bind_rows(tibble(item = "api_terms_in_final_nodes", value = as.character(length(intersect(raw_api_terms, selected$term))))) |>
               bind_rows(tibble(item = "api_error", value = as.character(api_error))) |>
               bind_rows(tibble(item = "extraction_engine_used", value = as.character(extraction_engine_used))) |>
               bind_rows(tibble(item = "en_tail_keyword_engine_loaded", value = as.character(isTRUE(.en_tail_engine_loaded)))) |>
@@ -7905,8 +9391,11 @@ server <- function(input, output, session) {
       })
     }, error = function(e) {
       log_pipeline_step("ERROR", status = "ERROR", details = conditionMessage(e), start_time = analysis_start_time)
+      engine_status(paste0("Analysis failed: ", conditionMessage(e)))
       processing_now(FALSE)
-      last_done(NULL)
+      last_done(paste0("<b>Analysis could not complete.</b> ",
+                       htmltools::htmlEscape(conditionMessage(e)),
+                       " The app is ready for another file or run."))
       msg <- conditionMessage(e)
       if (!nzchar(msg) || identical(msg, "[object Object]")) {
         msg <- "Analysis failed during phrase screening or network construction. Try semantic phrases mode, Top-N = 20, Min edge docs = 1, and keep Exclude references checked."
@@ -7921,8 +9410,79 @@ server <- function(input, output, session) {
   analysis_view <- reactive({
     final_node_editor_version()
     edited <- final_node_editor_analysis()
-    if (!is.null(edited)) return(edited)
-    .v7_apply_node_editor_to_analysis_app(analysis_base(), final_node_editor_map())
+    if (!is.null(edited)) {
+      a <- edited
+    } else {
+      a <- analysis_base()
+      map <- final_node_editor_map()
+      a <- if (is.data.frame(a$lda_topics) && length(map))
+        .v26_apply_node_editor_direct_app(a, unname(map)) else
+        .v7_apply_node_editor_to_analysis_app(a, map)
+    }
+    apply_lda_topic_labels_app(a, lda_topic_label_map())
+  })
+
+  observeEvent(input$update_lda_topic_labels, {
+    a <- analysis_view()
+    topics <- a$lda_topics
+    if (!is.data.frame(topics) || !nrow(topics)) {
+      lda_topic_labels_status("No LDA topics are available. Run an LDA analysis first.")
+      return(invisible(NULL))
+    }
+    raw <- sub("[\r\n]+$", "", as.character(input$lda_topic_labels_text %||% ""))
+    labels <- trimws(strsplit(raw, "\n", fixed = TRUE)[[1]])
+    expected <- as.character(topics$topic)
+    if (length(labels) != length(expected) || any(!nzchar(labels))) {
+      msg <- sprintf("Update rejected: enter %d nonempty topic labels, one per line in the displayed order.", length(expected))
+      lda_topic_labels_status(msg)
+      showNotification(msg, type = "error", duration = 7)
+      return(invisible(NULL))
+    }
+    lda_topic_label_map(stats::setNames(labels, expected))
+    lda_topic_labels_status(sprintf("Updated %d topic labels. LDA tables and plots have been redrawn; model probabilities and article assignments are unchanged.", length(labels)))
+    log_pipeline_step("5. LDA Topic Editor", status = "END", n = length(labels),
+                      details = "User revised LDA topic labels; tables and plots redrawn without refitting LDA.",
+                      preview = labels, start_time = Sys.time())
+  })
+
+  observeEvent(input$reset_lda_topic_labels, {
+    lda_topic_label_map(NULL)
+    a <- analysis_view()
+    updateTextAreaInput(session, "lda_topic_labels_text",
+                        value = lda_topic_editor_lines_app(a$lda_topics))
+    lda_topic_labels_status("Topic labels restored from the current analysis.")
+  })
+
+  output$lda_topic_labels_status <- renderText(lda_topic_labels_status())
+
+  output$word_cloud_note <- renderText({
+    a <- tryCatch(analysis_view(), error = function(e) NULL)
+    nodes <- word_cloud_nodes_app(a)
+    if (!nrow(nodes)) return("Run an analysis to show its final nodes.")
+    sprintf("%d final nodes; size follows nodes$value and color follows cluster.",
+            nrow(nodes))
+  })
+  output$word_cloud_cluster_legend <- renderUI({
+    a <- tryCatch(analysis_view(), error = function(e) NULL)
+    nodes <- word_cloud_nodes_app(a)
+    colors <- word_cloud_cluster_colors_app(nodes)
+    if (!length(colors)) return(NULL)
+    tags$div(
+      style = "display:flex; flex-wrap:wrap; gap:12px; margin:8px 0 14px 0;",
+      lapply(names(colors), function(id) {
+        label <- if (grepl("^C[0-9]+$", id)) id else paste0("C", id)
+        tags$span(style = "display:inline-flex; align-items:center; gap:5px;",
+                  tags$span(style = paste0("display:inline-block; width:12px; height:12px; background:",
+                                           colors[[id]], "; border:1px solid #555;")),
+                  label)
+      })
+    )
+  })
+  output$word_cloud <- wordcloud2::renderWordcloud2({
+    a <- tryCatch(analysis_view(), error = function(e) NULL)
+    nodes <- word_cloud_nodes_app(a)
+    shiny::req(nrow(nodes) > 0L)
+    word_cloud_widget_app(nodes, input$word_cloud_font_scale %||% 1)
   })
 
   # ---- v24 ORIGINAL UI PATCH: robust autofill final_nodes_text ----
@@ -7955,6 +9515,11 @@ server <- function(input, output, session) {
   observeEvent(analysis_base(), {
     a <- analysis_base()
     nm <- .v7_node_names_from_analysis_app(a)
+    lda_topic_label_map(NULL)
+    lda_topic_labels_status(if (is.data.frame(a$lda_topics) && nrow(a$lda_topics))
+      "Topic labels are ready to edit." else "Run an LDA analysis to edit its topic labels.")
+    updateTextAreaInput(session, "lda_topic_labels_text",
+                        value = lda_topic_editor_lines_app(a$lda_topics))
     final_node_editor_map(NULL)
     final_node_editor_analysis(NULL)
     final_node_editor_version(final_node_editor_version() + 1L)
@@ -7984,6 +9549,9 @@ server <- function(input, output, session) {
     nm <- .v7_node_names_from_analysis_app(analysis_base())
     final_node_editor_map(NULL)
     final_node_editor_analysis(NULL)
+    if (is.null(lda_topic_label_map()))
+      updateTextAreaInput(session, "lda_topic_labels_text",
+                          value = lda_topic_editor_lines_app(analysis_base()$lda_topics))
     final_node_editor_version(final_node_editor_version() + 1L)
     updateTextAreaInput(session, "final_nodes_text", value = paste(nm, collapse = "\n"))
     final_node_editor_status("Reset complete: algorithmic final nodes are restored.")
@@ -8003,12 +9571,21 @@ server <- function(input, output, session) {
       showNotification("Node count must stay the same: one revised name per original node.", type = "error", duration = 6)
       return(invisible(NULL))
     }
+    if (is.data.frame(analysis_base()$lda_topics) && anyDuplicated(new)) {
+      final_node_editor_status("Update rejected: LDA graphical node names must be unique.")
+      showNotification("Each LDA node needs a unique name.", type = "error", duration = 6)
+      return(invisible(NULL))
+    }
     mp <- stats::setNames(new, old)
     final_node_editor_map(mp)
     edited_analysis <- .v26_apply_node_editor_direct_app(analysis_base(), new)
     final_node_editor_analysis(edited_analysis)
+    if (is.data.frame(edited_analysis$lda_topics) && is.null(lda_topic_label_map()))
+      updateTextAreaInput(session, "lda_topic_labels_text",
+                          value = lda_topic_editor_lines_app(edited_analysis$lda_topics))
     final_node_editor_version(final_node_editor_version() + 1L)
-    final_node_editor_status(paste0("Updated ", length(mp), " final node names. Edges are remapped and visuals are rerun from the revised labels."))
+    final_node_editor_status(paste0("Updated ", length(mp), " final node names. Edges and visuals use the revised labels.",
+      if (is.data.frame(edited_analysis$lda_topics)) " LDA topic labels and article dendrogram were updated; model probabilities and assignments were preserved." else ""))
     log_pipeline_step("5. Final Nodes Editor", status = "END", n = c(nodes = length(mp)), details = "User revised final nodes; nodes/edges remapped before visualization.", preview = new, start_time = Sys.time())
     updateTabsetPanel(session, "main_tabs", selected = "Network")
   })
@@ -8030,6 +9607,12 @@ server <- function(input, output, session) {
   observeEvent(run_counter(), {
     if (isTRUE(demo_active())) {
       req(file.exists(demo_pdf_path()))
+    } else if (identical(current_source_mode_app(), "pdf_batch")) {
+      req(dir.exists(input$pdf_batch_folder %||% ""))
+    } else if (identical(current_source_mode_app(), "hospital_websites")) {
+      req(nrow(hospital_selection()) >= 3L)
+    } else if (using_paste()) {
+      req(nzchar(trimws(input$paste_text_input %||% "")))
     } else if (using_url()) {
       req(nzchar(trimws(input$url_input %||% "")))
     } else {
@@ -8043,9 +9626,101 @@ server <- function(input, output, session) {
     # when visual data are ready.
     a <- analysis_view()
     if (!is.null(a) && is.data.frame(a$export_nodes) && nrow(a$export_nodes) > 0) {
-      updateTabsetPanel(session, "main_tabs", selected = "Network")
+      updateTabsetPanel(session, "main_tabs", selected =
+        if (isTRUE(a$source_mode %in% c("pasted_ama_references_coword",
+                                      "uploaded_pubmed_references_coword"))) "Reference co-word"
+        else if (is.data.frame(a$lda_topics)) "LDA topics" else "Network")
     }
   }, ignoreInit = TRUE)
+
+  output$reference_pairs <- renderDT({
+    a <- analysis_view()
+    shiny::validate(shiny::need(is.data.frame(a$reference_pairs),
+                                "Check References only under pasted text and run the analysis."))
+    datatable(a$reference_pairs, options = list(pageLength = 20, scrollX = TRUE), rownames = FALSE)
+  })
+
+  output$lda_topics <- renderDT({
+    a <- analysis_view()
+    shiny::validate(shiny::need(is.data.frame(a$lda_topics), "Upload an Excel article bundle and run LDA to see topics."))
+    datatable(a$lda_topics, options = list(pageLength = 10, scrollX = TRUE), rownames = FALSE)
+  })
+  output$lda_topic_frequency_note <- renderText({
+    a <- analysis_view()
+    shiny::validate(shiny::need(is.data.frame(a$lda_articles), "Run an Excel article bundle to see topic frequency."))
+    assigned <- sum(!is.na(a$lda_articles$topic))
+    sprintf("All %d input rows: %d assigned to an LDA topic; %d unclassified (see reason in the article table). LDA assigns rows with usable phrases; matching the displayed topic leader is not required. The dendrogram below shows up to four rows per topic.",
+            nrow(a$lda_articles), assigned, nrow(a$lda_articles) - assigned)
+  })
+  output$lda_topic_frequency <- renderPlot({
+    a <- analysis_view()
+    shiny::validate(shiny::need(is.data.frame(a$lda_articles) && is.data.frame(a$lda_topics),
+                                "Run an Excel article bundle to see topic frequency."))
+    topic_ids <- paste0("T", a$lda_topics$topic)
+    keys <- ifelse(is.na(a$lda_articles$topic), "Unclassified",
+                   paste0("T", a$lda_articles$topic))
+    frequency <- as.integer(table(factor(keys, levels = c(topic_ids, "Unclassified"))))
+    labels <- c(paste0(topic_ids, ": ", stringr::str_trunc(a$lda_topics$label, 55)),
+                "Unclassified")
+    plot_data <- data.frame(topic = c(topic_ids, "Unclassified"),
+                            label = factor(labels, levels = rev(labels)),
+                            articles = frequency)
+    colors <- c(grDevices::hcl.colors(length(topic_ids), "Dark 3"), "#88929C")
+    names(colors) <- plot_data$topic
+    ggplot2::ggplot(plot_data, ggplot2::aes(x = label, y = articles, fill = topic)) +
+      ggplot2::geom_col(width = .7) +
+      ggplot2::geom_text(ggplot2::aes(label = articles), hjust = -.2,
+                         size = 5.5, fontface = "bold", color = "black") +
+      ggplot2::coord_flip() +
+      ggplot2::scale_fill_manual(values = colors, guide = "none") +
+      ggplot2::expand_limits(y = max(1, frequency) * 1.15 + 1) +
+      ggplot2::labs(x = NULL, y = "Rows", title = "All uploaded rows by LDA topic") +
+      ggplot2::theme_minimal(base_size = 16) +
+      ggplot2::theme(
+        axis.text.y = ggplot2::element_text(size = 16, face = "bold", color = "black"),
+        axis.text.x = ggplot2::element_text(size = 14, face = "bold", color = "black"),
+        axis.title.x = ggplot2::element_text(size = 16, face = "bold", color = "black"),
+        plot.title = ggplot2::element_text(size = 18, face = "bold", color = "black"),
+        plot.margin = ggplot2::margin(16, 26, 16, 12)
+      )
+  }, res = 120)
+  output$lda_articles <- renderDT({
+    a <- analysis_view()
+    shiny::validate(shiny::need(is.data.frame(a$lda_articles), "No LDA article assignments are available."))
+    datatable(a$lda_articles, options = list(pageLength = 20, scrollX = TRUE), rownames = FALSE)
+  })
+  output$failed_websites_panel <- renderUI({
+    a <- analysis_view()
+    if (!identical(a$source_mode, "hospital_websites") ||
+        !is.data.frame(a$lda_articles)) return(NULL)
+    failed <- a$lda_articles[is.na(a$lda_articles$topic), , drop = FALSE]
+    if (!nrow(failed)) return(tags$p("All websites were classified."))
+    tags$div(
+      tags$h4(paste0("Failed or unclassified websites (", nrow(failed), ")")),
+      DTOutput("failed_websites")
+    )
+  })
+  output$failed_websites <- renderDT({
+    a <- analysis_view()
+    shiny::req(identical(a$source_mode, "hospital_websites"),
+               is.data.frame(a$lda_articles))
+    failed <- a$lda_articles[is.na(a$lda_articles$topic),
+                             c("title", "doi_link", "fetch_status", "unclassified_reason"),
+                             drop = FALSE]
+    names(failed) <- c("Website", "URL", "Extraction status", "Reason")
+    datatable(failed, options = list(pageLength = 10, scrollX = TRUE),
+              rownames = FALSE)
+  })
+  output$lda_article_dendrogram <- renderPlot({
+    a <- analysis_view()
+    shiny::validate(shiny::need(is.list(a$lda_tree), "Upload an Excel article bundle and run LDA to see the article dendrogram."))
+    draw_article_lda_dendrogram_app(a$lda_tree)
+  }, res = 120)
+  output$lda_coherence <- renderDT({
+    a <- analysis_view()
+    shiny::validate(shiny::need(is.data.frame(a$lda_coherence), "No LDA coherence scores are available."))
+    datatable(a$lda_coherence, options = list(pageLength = 10), rownames = FALSE)
+  })
 
   output$extracted_terms <- renderDT({
     req(analysis_view())
@@ -8264,7 +9939,8 @@ server <- function(input, output, session) {
         nodes = ss_in$nodes,
         results = ss_in$results,
         res = ss_in$res,
-        top_n = min(as.integer(input$top_n %||% 20L), nrow(ss_in$sil_df)),
+        top_n = if (is.data.frame(analysis_view()$lda_topics)) nrow(ss_in$sil_df) else
+          min(as.integer(input$top_n %||% 20L), nrow(ss_in$sil_df)),
         font_scale = 1.65
       )
     }, error = function(e) {
@@ -8302,7 +9978,8 @@ server <- function(input, output, session) {
           nodes = ss_in$nodes,
           results = ss_in$results,
           res = ss_in$res,
-          top_n = min(as.integer(input$top_n %||% 20L), nrow(ss_in$sil_df)),
+          top_n = if (is.data.frame(analysis_view()$lda_topics)) nrow(ss_in$sil_df) else
+            min(as.integer(input$top_n %||% 20L), nrow(ss_in$sil_df)),
           outfile = file,
           width = 16,
           height = 10,
@@ -8550,7 +10227,7 @@ server <- function(input, output, session) {
       if (!requireNamespace("htmlwidgets", quietly = TRUE)) {
         stop("Package 'htmlwidgets' is required for HTML network export. Please install.packages('htmlwidgets').")
       }
-      net_obj <- build_network_objects(analysis_view())
+      net_obj <- build_network_objects(analysis_view(), font_scale = input$network_font_scale %||% 0.7)
       widget <- visNetwork(net_obj$nodes, net_obj$edges) |>
         visEdges(arrows = "to", smooth = FALSE) |>
         visNodes(scaling = list(min = 12, max = 35)) |>
@@ -8669,9 +10346,17 @@ server <- function(input, output, session) {
   x
 }
 
-build_network_objects <- function(analysis_obj) {
+build_network_objects <- function(analysis_obj, font_scale = 0.7) {
+    font_scale <- suppressWarnings(as.numeric(font_scale)[1])
+    if (!is.finite(font_scale)) font_scale <- 0.7
+    font_scale <- max(0.4, min(1.5, font_scale))
     selected <- as.data.frame(analysis_obj$selected %||% data.frame(), stringsAsFactors = FALSE)
     edges <- as.data.frame(analysis_obj$edges %||% analysis_obj$export_edges %||% data.frame(), stringsAsFactors = FALSE)
+    lda_mode <- is.data.frame(analysis_obj$lda_topics)
+    value_label <- if (lda_mode && is.data.frame(analysis_obj$lda_articles) &&
+                       any(is.finite(analysis_obj$lda_articles$citations))) "Citation sum" else
+      if (lda_mode) "Article frequency" else "Score"
+    group_label <- if (lda_mode) "LDA topic" else "Cluster"
 
     if (!nrow(selected)) {
       return(list(
@@ -8733,12 +10418,12 @@ build_network_objects <- function(analysis_obj) {
       shape = ifelse(selected$is_leader %in% TRUE, "star", "dot"),
       title = paste0(
         "<b>", htmltools::htmlEscape(labels), "</b>",
-        "<br>Cluster: C", htmltools::htmlEscape(as.character(selected$topic)),
-        "<br>Score: ", htmltools::htmlEscape(round(selected$score, 3)),
+        "<br>", group_label, ": C", htmltools::htmlEscape(as.character(selected$topic)),
+        "<br>", value_label, ": ", htmltools::htmlEscape(round(selected$score, 3)),
         "<br>Source: ", htmltools::htmlEscape(selected$source_type),
         "<br>Author keyword: ", selected$author_keyword
       ),
-      font.size = ifelse(selected$.top3, 34, ifelse(selected$is_leader %in% TRUE, 25, 18)),
+      font.size = round(font_scale * ifelse(selected$.top3, 34, ifelse(selected$is_leader %in% TRUE, 25, 18))),
       font.face = ifelse(selected$.top3 | selected$is_leader, "bold", "normal"),
       stringsAsFactors = FALSE
     )
@@ -8776,10 +10461,201 @@ build_network_objects <- function(analysis_obj) {
   }
 
 
+  draw_flca_dendrogram_app <- function(analysis_obj) {
+    nodes <- as.data.frame(analysis_obj$selected %||% data.frame(), stringsAsFactors = FALSE)
+    if (!nrow(nodes) || !all(c("term", "topic") %in% names(nodes))) {
+      plot.new(); text(.5, .5, "No FLCA nodes are available."); return(invisible(NULL))
+    }
+    nodes$name <- trimws(as.character(nodes$term))
+    nodes$cluster <- as.character(nodes$topic)
+    node_values <- if ("value" %in% names(nodes)) nodes$value else nodes$score
+    node_value2 <- if ("value2" %in% names(nodes)) nodes$value2 else node_values
+    export_nodes <- analysis_obj$export_nodes
+    if (is.data.frame(export_nodes) && all(c("name", "value") %in% names(export_nodes))) {
+      matched <- match(nodes$name, as.character(export_nodes$name))
+      node_values[!is.na(matched)] <- export_nodes$value[matched[!is.na(matched)]]
+      if ("value2" %in% names(export_nodes))
+        node_value2[!is.na(matched)] <- export_nodes$value2[matched[!is.na(matched)]]
+    }
+    if (isTRUE(analysis_obj$source_mode %in% c("pasted_ama_references_coword",
+                                              "uploaded_pubmed_references_coword")) &&
+        length(analysis_obj$reference_node_values)) {
+      original_values <- analysis_obj$reference_node_values[nodes$name]
+      matched <- !is.na(original_values)
+      node_values[matched] <- original_values[matched]
+      original_value2 <- analysis_obj$reference_node_value2[nodes$name]
+      matched2 <- !is.na(original_value2)
+      node_value2[matched2] <- original_value2[matched2]
+    }
+    nodes$value <- suppressWarnings(as.numeric(node_values))
+    nodes$value[!is.finite(nodes$value)] <- 0
+    nodes$value2 <- suppressWarnings(as.numeric(node_value2))
+    nodes$value2[!is.finite(nodes$value2)] <- 0
+    nodes <- nodes[!is.na(nodes$name) & nzchar(nodes$name) & !duplicated(nodes$name), , drop = FALSE]
+    if (!nrow(nodes)) {
+      plot.new(); text(.5, .5, "No named FLCA nodes are available."); return(invisible(NULL))
+    }
+    nodes$is_leader <- if ("is_leader" %in% names(nodes)) nodes$is_leader %in% TRUE else FALSE
+    nodes$cluster[is.na(nodes$cluster) | !nzchar(nodes$cluster)] <- "1"
+    clusters <- unique(nodes$cluster)
+    leaders <- vapply(clusters, function(cl) {
+      members <- which(nodes$cluster == cl)
+      marked <- members[nodes$is_leader[members]]
+      if (length(marked)) nodes$name[marked[1L]] else
+        nodes$name[members[order(-nodes$value[members], nodes$name[members])[1L]]]
+    }, character(1))
+    names(leaders) <- clusters
+    nodes$is_leader <- nodes$name %in% leaders
+    nodes <- nodes[order(match(nodes$cluster, clusters),
+                         !nodes$is_leader, -nodes$value, nodes$name), , drop = FALSE]
+    labels <- nodes$name
+    display_values <- nodes$value
+    if (is.data.frame(export_nodes) && all(c("name", "occ_n") %in% names(export_nodes))) {
+      occurrence_counts <- suppressWarnings(as.numeric(export_nodes$occ_n[match(labels, export_nodes$name)]))
+      matched <- is.finite(occurrence_counts)
+      display_values[matched] <- occurrence_counts[matched]
+    }
+    display_labels <- paste0(labels, " (", format(display_values, trim = TRUE, scientific = FALSE), ")")
+    edges <- as.data.frame(analysis_obj$edges %||% data.frame(), stringsAsFactors = FALSE)
+    if (nrow(edges) && all(c("term1", "term2") %in% names(edges))) {
+      edges$parent <- trimws(as.character(edges$term1))
+      edges$child <- trimws(as.character(edges$term2))
+      edges$weight <- suppressWarnings(as.numeric(edges$WCD %||% rep(1, nrow(edges))))
+      edges <- edges[edges$parent %in% labels & edges$child %in% labels &
+                       edges$parent != edges$child & is.finite(edges$weight) &
+                       edges$weight > 0, c("parent", "child", "weight"), drop = FALSE]
+      edges <- edges[order(-edges$weight, edges$parent, edges$child), , drop = FALSE]
+      edges <- edges[!duplicated(edges$child), , drop = FALSE]
+    } else {
+      edges <- data.frame(parent = character(), child = character(), weight = numeric())
+    }
+    # A follower keeps its strongest observed link. The FLCA view completes
+    # missing links with its cluster leader; the LDA view keeps them isolated.
+    parent <- setNames(rep(NA_character_, length(labels)), labels)
+    weight <- setNames(rep(NA_real_, length(labels)), labels)
+    if (nrow(edges)) for (i in seq_len(nrow(edges))) {
+      child <- edges$child[i]
+      candidate <- edges$parent[i]
+      chain <- candidate
+      while (!is.na(parent[tail(chain, 1L)]) && !(child %in% chain)) {
+        chain <- c(chain, parent[tail(chain, 1L)])
+        if (anyDuplicated(chain)) break
+      }
+      if (!(child %in% chain) && !anyDuplicated(chain)) {
+        parent[child] <- candidate
+        weight[child] <- edges$weight[i]
+      }
+    }
+    if (!is.data.frame(analysis_obj$lda_topics))
+      for (name in labels) if (is.na(parent[name]) && !nodes$is_leader[match(name, labels)]) {
+        root <- leaders[nodes$cluster[match(name, labels)]]
+        if (length(root) && !is.na(root) && name != root) parent[name] <- root
+      }
+    y <- setNames(rev(seq_along(labels)), labels)
+    children <- split(names(parent)[!is.na(parent)], parent[!is.na(parent)])
+    # Work from leaves to roots so a long follower chain does not recurse
+    # through R's C stack. Each node is queued after all its children.
+    depth <- setNames(rep(0, length(labels)), labels)
+    remaining <- setNames(lengths(children[labels]), labels)
+    queue <- character(length(labels))
+    leaves <- labels[remaining == 0L]
+    queue[seq_along(leaves)] <- leaves
+    head <- 1L
+    tail <- length(leaves)
+    while (head <= tail) {
+      child <- queue[head]
+      head <- head + 1L
+      ancestor <- parent[child]
+      if (is.na(ancestor)) next
+      depth[ancestor] <- max(depth[ancestor], depth[child] + 1)
+      remaining[ancestor] <- remaining[ancestor] - 1L
+      if (remaining[ancestor] == 0L) {
+        tail <- tail + 1L
+        queue[tail] <- ancestor
+      }
+    }
+    max_height <- max(depth) + 1
+    branch_scale <- .72
+    tree_width <- max_height * branch_scale
+    label_space <- max(2.6, min(6.5, max(nchar(display_labels, type = "width")) * .13))
+    cluster_rgb <- grDevices::col2rgb(grDevices::hcl.colors(length(clusters), "Set 2"))
+    cluster_colors <- setNames(
+      grDevices::rgb((cluster_rgb[1, ] + 255) / 2,
+                     (cluster_rgb[2, ] + 255) / 2,
+                     (cluster_rgb[3, ] + 255) / 2,
+                     maxColorValue = 255),
+      clusters
+    )
+    old_par <- par(no.readonly = TRUE)
+    on.exit(par(old_par), add = TRUE)
+    par(mar = c(4, 4, 5, 2), xpd = NA)
+    plot(NA, xlim = c(-.2, tree_width + label_space),
+         ylim = c(.3, length(labels) + .7),
+         axes = FALSE, xlab = "", ylab = "",
+         main = sprintf("%s dendrogram: %d nodes in %d clusters",
+                        if (is.data.frame(analysis_obj$lda_topics)) "LDA topic" else "FLCA",
+                        length(labels), length(clusters)))
+    axis(1, at = seq.int(0, ceiling(max_height)) * branch_scale,
+         labels = seq.int(ceiling(max_height), 0), col.axis = "grey40")
+    mtext("Hierarchy layer", side = 1, line = 2.4, cex = .85)
+    roots <- labels[is.na(parent)]
+    if (length(roots) > 1L) {
+      segments(0, min(y[roots]), 0, max(y[roots]),
+               col = "grey70", lty = 2, lwd = 1.5)
+    }
+    for (root in roots) {
+      segments(0, y[root], tree_width, y[root], col = "#C00000", lwd = 2.5)
+    }
+    for (name in labels) {
+      kids <- children[[name]]
+      if (!length(kids)) next
+      join <- (max_height - depth[name]) * branch_scale
+      segments(join, min(y[c(name, kids)]), join, max(y[c(name, kids)]),
+               col = "grey55", lwd = 1.5)
+      if (isTRUE(analysis_obj$source_mode %in% c("pasted_ama_references_coword",
+                                                "uploaded_pubmed_references_coword")) &&
+          is.na(parent[name]))
+        points(join, y[name], pch = 4, col = "#8E44AD", cex = 1.1, lwd = 2)
+      for (child in kids) {
+        segments(join, y[child], tree_width, y[child], col = "grey55",
+                 lwd = if (is.finite(weight[child])) 1.5 + 3 * weight[child] /
+                   max(edges$weight) else 1.5)
+        if (is.finite(weight[child])) {
+          link_label <- if (isTRUE(analysis_obj$source_mode %in%
+                                   c("pasted_ama_references_coword",
+                                     "uploaded_pubmed_references_coword")))
+            paste0("(", format(nodes$value2[match(child, labels)], trim = TRUE,
+                               scientific = FALSE), ")") else
+            format(round(weight[child], 2), trim = TRUE)
+          text((join + tree_width) / 2, y[child] + .18,
+               link_label,
+               cex = .68, font = 2, col = "#333333")
+        }
+      }
+    }
+    sizes <- .8 + 1.4 * sqrt(pmax(nodes$value, 0) / max(1, nodes$value))
+    points(rep(tree_width, length(labels)), y[labels], pch = 21, cex = sizes,
+           bg = cluster_colors[nodes$cluster], col = "grey25")
+    top3 <- labels[order(-nodes$value, labels)][seq_len(min(3L, length(labels)))]
+    label_colors <- rep("black", length(labels))
+    label_colors[match(top3, labels)] <- c("#C00000", "#0645AD", "#8B4513")[seq_along(top3)]
+    text(rep(tree_width + .16, length(labels)), y[labels], display_labels,
+         adj = c(0, .5), cex = if (length(labels) > 15L) .7 else .82,
+         font = 2, col = label_colors)
+    legend("topright", legend = paste0("C", clusters), fill = cluster_colors,
+           border = "grey30", bty = "n", cex = .8, horiz = TRUE)
+    invisible(NULL)
+  }
+
+  output$flca_dendrogram <- renderPlot({
+    req(analysis_view())
+    draw_flca_dendrogram_app(analysis_view())
+  }, res = 120)
+
   # ---- Network output: required by visNetworkOutput("net") --------------------
   output$net <- visNetwork::renderVisNetwork({
     req(analysis_view())
-    net_obj <- build_network_objects(analysis_view())
+    net_obj <- build_network_objects(analysis_view(), font_scale = input$network_font_scale %||% 0.7)
 
     shiny::validate(
       shiny::need(is.data.frame(net_obj$nodes) && nrow(net_obj$nodes) > 0,
@@ -9352,7 +11228,8 @@ build_network_objects <- function(analysis_obj) {
                                           groupColors = NULL,
                                           sectorColors = NULL,
                                           groupnamePadding = 6,
-                                          transparency = 0.25) {
+                                          transparency = 0.25,
+                                          size_px = 720L) {
     if (!requireNamespace("chorddiag", quietly = TRUE)) return(NULL)
 
     fn <- chorddiag::chorddiag
@@ -9408,11 +11285,16 @@ build_network_objects <- function(analysis_obj) {
     if ("showTicks" %in% fml) args$showTicks <- TRUE
     if ("showTooltips" %in% fml) args$showTooltips <- TRUE
     if ("margin" %in% fml) args$margin <- 90
-    if ("height" %in% fml) args$height <- 720
-    if ("width" %in% fml) args$width <- 720
+    if ("height" %in% fml) args$height <- size_px
+    if ("width" %in% fml) args$width <- size_px
     if ("transparency" %in% fml) args$transparency <- transparency
 
-    do.call(fn, args)
+    widget <- do.call(fn, args)
+    if (inherits(widget, "htmlwidget")) {
+      widget$width <- size_px
+      widget$height <- size_px
+    }
+    widget
   }
 
   .real_chorddiag_payload_app <- function(analysis_obj, min_wcd = 1) {
@@ -9495,10 +11377,12 @@ build_network_objects <- function(analysis_obj) {
   output$chord_static_plot <- renderPlot({
     req(analysis_view())
     draw_chord_static_app(analysis_view(), min_wcd = input$chord_min_wcd %||% 1, transparency = input$chord_transparency %||% 0.25)
-  }, width = 1400, height = 1000, res = 144)
+  }, width = function() as.integer(input$chord_size %||% 720L),
+     height = function() as.integer(input$chord_size %||% 720L), res = 144)
 
   output$chord_ui <- renderUI({
     req(analysis_view())
+    chord_size <- max(450L, min(1100L, as.integer(input$chord_size %||% 720L)))
     payload <- .real_chorddiag_payload_app(analysis_view(), min_wcd = input$chord_min_wcd %||% 1)
 
     if (is.null(payload) || isFALSE(payload$ok)) {
@@ -9516,14 +11400,16 @@ build_network_objects <- function(analysis_obj) {
           groupColors = payload$groupColors,
           sectorColors = payload$sectorColors,
           groupnamePadding = input$chord_groupname_padding %||% 6,
-          transparency = input$chord_transparency %||% 0.25
+          transparency = input$chord_transparency %||% 0.25,
+          size_px = chord_size
         )
       }, error = function(e) {
         tags$div(class = "run-help",
                  HTML(paste0("<b>chorddiag failed:</b> ", htmltools::htmlEscape(conditionMessage(e)),
                              "<br>Using static circlize fallback below.")))
       })
-      if (!is.null(w) && !inherits(w, "shiny.tag")) return(w)
+      if (!is.null(w) && !inherits(w, "shiny.tag"))
+        return(tags$div(style = sprintf("width:%dpx; max-width:100%%; margin:auto;", chord_size), w))
     }
 
     # Static real chord fallback.
@@ -9531,7 +11417,8 @@ build_network_objects <- function(analysis_obj) {
       return(tagList(
         tags$div(class = "run-help",
                  HTML("Package <code>chorddiag</code> is not installed; showing static <code>circlize::chordDiagram()</code>. For interactive chord, run <code>install.packages('chorddiag')</code>.")),
-        plotOutput("chord_static_plot", height = "720px")
+        plotOutput("chord_static_plot", height = paste0(chord_size, "px"),
+                   width = paste0(chord_size, "px"))
       ))
     }
 
@@ -10058,12 +11945,33 @@ if (exists("make_chinese_analysis_directsafe_app", mode = "function")) {
 .zh_v30_clean_pdf_text <- function(x) {
   x <- paste(as.character(x %||% ""), collapse = "\n")
   x <- gsub("\r\n?", "\n", x, perl = TRUE)
-  # Drop English abstract/front matter when a Chinese title/abstract exists.
-  pos <- regexpr("驗證台灣醫院|摘要|壹、|壹、 前言", x, perl = TRUE)
-  if (is.finite(pos[1]) && pos[1] > 0) x <- substring(x, pos[1])
-  # Drop references and author bio.
-  x <- sub("參考文獻[\\s\\S]*$", "", x, perl = TRUE)
-  x <- sub("作者簡介[\\s\\S]*$", "", x, perl = TRUE)
+  # The upstream manuscript section filter retains the title and abstract.
+  # Also stop here for callers that bypass that filter.
+  lines <- strsplit(x, "\n", fixed = TRUE)[[1]]
+  end_heading <- which(grepl(
+    "^[[:blank:]]*(參考文獻|参考文献|參考|References|Bibliography|作者簡介|附錄)(?:[[:blank:]]{2,}|$|[:：])",
+    lines, ignore.case = TRUE, perl = TRUE))
+  if (length(end_heading)) {
+    x <- paste(lines[seq_len(end_heading[[1]] - 1L)], collapse = "\n")
+  } else {
+    # A plain-text paste can flatten the references heading and its first
+    # citation into one line. Use the final heading-like occurrence in the
+    # back half only when it is followed by citation-style text.
+    refs <- gregexpr("\\b(?:References|Bibliography)\\b|參考文獻|参考文献", x,
+                     ignore.case = TRUE, perl = TRUE)[[1]]
+    ref_idx <- which(refs > nchar(x) / 2L & refs < nchar(x) - 100L)
+    if (length(ref_idx)) {
+      for (idx in rev(ref_idx)) {
+        ref_pos <- refs[idx]
+        after <- substring(x, ref_pos + attr(refs, "match.length")[idx])
+        if (grepl("^[[:space:]]*(?:\\[?[0-9]{1,3}\\]?\\.?[[:space:]]+|[A-Z][a-z]+[[:space:]]+[A-Z][a-z]+)",
+                  after, perl = TRUE)) {
+          x <- substring(x, 1L, ref_pos - 1L)
+          break
+        }
+      }
+    }
+  }
   # Remove repeated headers/footers and page bars.
   x <- gsub("驗證台灣醫院門診病人三高\\(抗血壓、抗血脂、抗血糖\\)重複處方間的關聯", " ", x, perl = TRUE)
   x <- gsub("醫療資訊雜誌第[一二三四五六七八九十百零0-9]+卷第[一二三四五六七八九十百零0-9]+期", " ", x, perl = TRUE)
@@ -10178,8 +12086,9 @@ make_chinese_analysis_directsafe_app <- function(docs_tbl,
 
   terms <- .zh_v30_extract_terms(clean_text, top_n = max(80L, top_n * 5L))
   manual_kw <- unique(gsub("[^\\p{Han}]", "", as.character(author_keywords_manual %||% character(0)), perl = TRUE))
-  manual_kw <- manual_kw[nzchar(manual_kw)]
-  manual_kw <- manual_kw[!vapply(manual_kw, .zh_v30_bad_term, logical(1))]
+  # Explicit author keywords are already cleaned by the input parser. A broad
+  # phrase break character (for example 在 in 潛在) must not discard them.
+  manual_kw <- manual_kw[nchar(manual_kw, type = "chars") >= 2L & nchar(manual_kw, type = "chars") <= 20L]
   terms <- unique(c(manual_kw, terms))
 
   if (!length(terms)) {
@@ -10214,10 +12123,16 @@ make_chinese_analysis_directsafe_app <- function(docs_tbl,
     z <- gsub(" ", "", z, fixed = TRUE)
     z
   }
-  nodes0$name <- vapply(nodes0$name, .zh_v31_final_label, character(1))
-  nodes0 <- nodes0[nzchar(nodes0$name) & !vapply(nodes0$name, .zh_v30_bad_term, logical(1)), , drop = FALSE]
+  nodes0$name <- vapply(nodes0$name, function(z) {
+    if (z %in% manual_kw) z else .zh_v31_final_label(z)
+  }, character(1))
+  nodes0 <- nodes0[nzchar(nodes0$name) &
+    (nodes0$name %in% manual_kw | !vapply(nodes0$name, .zh_v30_bad_term, logical(1))), , drop = FALSE]
   nodes0 <- nodes0[!duplicated(nodes0$name), , drop = FALSE]
   nodes0 <- head(nodes0, top_n)
+  # Keep the raw whole-document term count separate from the ranking score.
+  # The dendrogram label uses this count; FLCA and node sizing keep the score.
+  nodes0$occ_n <- vapply(nodes0$name, count_one, integer(1))
   nodes0$value2 <- nodes0$value
 
   # Co-occurrence by sentence/unit among selected terms.
@@ -10275,7 +12190,9 @@ make_chinese_analysis_directsafe_app <- function(docs_tbl,
   aac_dashboard <- cluster_summary |> dplyr::mutate(score1 = 1, score2 = 1, score3 = 1, r = 1, AAC = 0.5)
   overall_aac <- mean(aac_dashboard$AAC, na.rm = TRUE)
 
-  export_nodes <- selected |> dplyr::transmute(name = term, value = as.numeric(score), value2 = as.numeric(score), carac = as.integer(topic), membership = as.integer(topic))
+  export_nodes <- selected |> dplyr::transmute(name = term, value = as.numeric(score), value2 = as.numeric(score),
+                                               occ_n = as.integer(nodes0$occ_n[match(term, nodes0$name)]),
+                                               carac = as.integer(topic), membership = as.integer(topic))
   export_edges <- edges_lf |> dplyr::transmute(term1 = as.character(term1), term2 = as.character(term2), WCD = as.integer(WCD), edge_type = as.character(edge_type))
   vertex_df <- data.frame(name = unique(as.character(selected$term)), stringsAsFactors = FALSE)
   g <- igraph::graph_from_data_frame(export_edges |> dplyr::transmute(from = term1, to = term2, weight = WCD), directed = TRUE, vertices = vertex_df)
@@ -10290,7 +12207,8 @@ make_chinese_analysis_directsafe_app <- function(docs_tbl,
   list(docs = docs_tbl, author_keywords = manual_kw, extracted = extracted, ranked = ranked, selected = selected,
        edges = export_edges, co_edges = export_edges, graph = g, sil_df = sil_df, cluster_summary = cluster_summary,
        aac_dashboard = aac_dashboard, overall_aac = overall_aac, extraction_log = extraction_log,
-       export_nodes = export_nodes, export_edges = export_edges, validation = validation, final_report = final_report,
+       export_nodes = export_nodes, export_edges = export_edges,
+       validation = validation, final_report = final_report,
        processing_log = processing_log_tbl %||% tibble::tibble())
 }
 
