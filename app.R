@@ -687,6 +687,7 @@ build_analysis_from_nodes_edges_direct_app <- function(nodes_df,
     )
   )
   out$processing_log <- processing_log_tbl %||% tibble::tibble()
+  out$source_mode <- source_mode
   out
 }
 
@@ -3534,10 +3535,9 @@ make_empty_error_analysis_app <- function(msg, processing_log_tbl = NULL) {
     ) |>
     select(term, topic, degree, doc_freq, tfidf_sum, score, source_type, author_keyword, exact_in_document)
 
-  leader_candidates <- flca_obj$edges$term1 %||% character(0)
   leader_map <- base |>
     group_by(topic) |>
-    arrange(desc(term %in% leader_candidates), desc(score), desc(degree), term, .by_group = TRUE) |>
+    arrange(desc(score), desc(degree), term, .by_group = TRUE) |>
     summarise(topic_leader = first(term), .groups = "drop")
 
   base |>
@@ -6527,76 +6527,30 @@ build_theme_summary_app <- function(analysis_obj) {
 
 
 
-# ---- Demo fallback nodes/edges ------------------------------------------------
-# Used only when the SOFTX demo PDF is selected but strict phrase extraction
-# returns no usable nodes. This keeps Run Demo functional even if filters are
-# tightened aggressively for Chinese/URL workflows.
-build_demo_fallback_analysis_app <- function(docs_tbl = NULL,
-                                             processing_log_tbl = NULL,
-                                             top_n = 20L) {
-  demo_terms <- c(
-    "text mining",
-    "data visualization",
-    "r shiny app",
-    "natural language processing",
-    "ai assistant",
-    "text analysis",
-    "data import",
-    "pre processing",
-    "topic modeling",
-    "polarity detection",
-    "word embeddings",
-    "lemmatization",
-    "pos tagging",
-    "open source",
-    "reproducible analysis",
-    "interactive interface",
-    "community detection",
-    "bibliometric analysis",
-    "social sciences",
-    "software accessibility"
-  )
-  top_n <- as.integer(top_n %||% 20L)
-  if (!is.finite(top_n) || top_n < 5L) top_n <- 20L
-  demo_terms <- head(demo_terms, top_n)
-
-  nodes_df <- tibble::tibble(
-    name = demo_terms,
-    value = seq(from = 100, by = -3, length.out = length(demo_terms))
-  )
-
-  # Connect terms into a sparse leader-follower-like demo network.
-  edges_df <- tibble::tibble(
-    term1 = c(
-      "text mining", "text mining", "data visualization", "r shiny app",
-      "natural language processing", "natural language processing", "text analysis",
-      "data import", "topic modeling", "polarity detection", "word embeddings",
-      "open source", "reproducible analysis", "interactive interface",
-      "community detection", "bibliometric analysis", "social sciences",
-      "software accessibility", "pre processing"
-    ),
-    term2 = c(
-      "data visualization", "text analysis", "r shiny app", "interactive interface",
-      "lemmatization", "pos tagging", "ai assistant",
-      "pre processing", "community detection", "word embeddings", "natural language processing",
-      "reproducible analysis", "software accessibility", "data visualization",
-      "topic modeling", "social sciences", "software accessibility",
-      "open source", "data import"
-    ),
-    WCD = c(8, 7, 7, 6, 6, 5, 5, 5, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3)
-  ) |>
-    dplyr::filter(term1 %in% nodes_df$name, term2 %in% nodes_df$name)
-
-  build_analysis_from_nodes_edges_direct_app(
-    nodes_df = nodes_df,
-    edges_df = edges_df,
-    source_mode = "demo_fallback_nodes_edges",
-    processing_log_tbl = processing_log_tbl
-  )
+# ---- Phrase occurrence counts for plot labels --------------------------------
+count_phrase_occurrences_in_docs_app <- function(docs_tbl, terms) {
+  texts <- if (is.data.frame(docs_tbl) && "text" %in% names(docs_tbl))
+    as.character(docs_tbl$text) else character()
+  texts[is.na(texts)] <- ""
+  normalize_words <- function(x) {
+    x <- tolower(x)
+    x <- gsub("\u00ad[[:space:]]*", "", x, perl = TRUE)
+    x <- gsub("(?<=\\p{L})-[[:space:]]*\\n[[:space:]]*(?=\\p{L})", "", x, perl = TRUE)
+    x <- gsub("[^\\p{L}\\p{N}]+", " ", x, perl = TRUE)
+    trimws(gsub("[[:space:]]+", " ", x, perl = TRUE))
+  }
+  texts <- normalize_words(texts)
+  vapply(terms, function(term) {
+    phrase <- normalize_words(term)
+    if (!nzchar(phrase)) return(0L)
+    pattern <- if (grepl("\\p{Han}", phrase, perl = TRUE)) phrase else
+      paste0("(?<![\\p{L}\\p{N}])", phrase, "(?![\\p{L}\\p{N}])")
+    sum(vapply(texts, function(txt) {
+      matches <- gregexpr(pattern, txt, perl = TRUE)[[1L]]
+      if (length(matches) == 1L && matches[1L] < 0L) 0L else length(matches)
+    }, integer(1)))
+  }, integer(1))
 }
-
-
-
 
 # ---- README.RM homepage panel ------------------------------------------------
 readme_rm_homepage_panel_app <- function() {
@@ -6930,7 +6884,7 @@ ui <- fluidPage(
       numericInput("min_edge_docs", "Min edge docs", value = 1, min = 1, step = 1),
       actionButton("run", "Run / re-run analysis"),
       actionButton("run_demo", "Run Demo: SOFTX-S-26-00528.pdf"),
-      tags$small("Uses SOFTX-S-26-00528.pdf located in the app.R folder as the demo upload."),
+      tags$small("Analyzes SOFTX-S-26-00528.pdf from the app.R folder using the current PDF extraction settings."),
       textInput("pdf_batch_folder", "PDF/TXT batch folder", value = "F:/submissionTO/pdf"),
       actionButton("run_pdf_batch", "Run PDF/TXT folder batch (LDA)"),
       tags$small("Reads each PDF or TXT file in this server folder as one LDA article. When Chinese document mode is checked, Chinese documents use the selected API or rule-based extractor; documents without substantial Chinese text remain unclassified."),
@@ -7057,12 +7011,25 @@ ui <- fluidPage(
                                                       height = "700px"))),
         tabPanel("Dendrogram",
           tags$h4("Topic dendrogram"),
+          tags$div(style = "color:#9B1C1C;font-weight:700;",
+                   textOutput("dendrogram_value_note")),
           tags$div(class = "run-help",
             "The tree uses the same final topic nodes and leader–follower links as Network. ",
             "Node colors identify clusters; red stems mark leaders, grey stems mark followers, ",
             "and dashed guides connect separate trees. Purple crosses mark red/grey junctions. AMA node labels show references per term (nodes$value); grey subbranch labels show author–journal occurrences (nodes$value2). Chinese whole-document node labels show raw phrase occurrences; their nodes$value remains the ranking score. Other links show WCD."
           ),
           plotOutput("flca_dendrogram", height = "1050px")
+        ),
+        tabPanel("Tree plot",
+          tags$div(style = "color:#9B1C1C;font-weight:700;",
+                   textOutput("tree_plot_value_note")),
+          tags$p(class = "run-help", "Vertical tree of the final analysis nodes, grouped by the same clusters as the dendrogram. Parenthesized labels show phrase counts when source text is available; bubble colors show clusters, grey branches show WCD, and the red stem joins cluster leaders."),
+          sliderInput("tree_plot_font_scale", "Tree plot font size", min = 1, max = 2,
+                      value = 1.4, step = .1),
+          downloadButton("download_tree_plot_pdf", "Download vector PDF"),
+          downloadButton("download_tree_plot_png", "Download 300 dpi PNG"),
+          tags$div(style = "overflow-x:auto; width:100%; margin-top:12px;",
+                   plotOutput("flca_tree_plot", width = "1800px", height = "1200px"))
         ),
         tabPanel("Reference co-word", DTOutput("reference_pairs")),
         tabPanel("Sentiment analysis",
@@ -8178,12 +8145,6 @@ server <- function(input, output, session) {
     updateCheckboxInput(session, "use_url_input", value = FALSE)
     updateTextInput(session, "url_input", value = "")
 
-    # The packaged SOFTX demo is English; avoid accidentally rerunning the
-    # Chinese extractor if the Chinese checkbox was left checked from a prior run.
-    updateCheckboxInput(session, "chinese_doc_mode", value = FALSE)
-    updateSelectInput(session, "api_extract_mode", selected = "tfidf_only")
-    updateSelectInput(session, "extract_mode", selected = "semantic")
-
     path <- demo_pdf_path()
     if (!file.exists(path)) {
       demo_active(FALSE)
@@ -8716,7 +8677,13 @@ server <- function(input, output, session) {
             stop("Select an Excel source below Upload data file before running this workbook.")
           } else {
             incProgress(0.05, detail = "Preparing document units...")
-            chosen_text_col <- if (!is.null(input$text_col) && nzchar(input$text_col)) input$text_col else names(raw_data())[1]
+            chosen_text_col <- if (current_source_mode_app() %in% c("demo", "upload") &&
+                                   "text" %in% names(raw_data()) &&
+                                   (identical(current_source_mode_app(), "demo") ||
+                                      (!is.null(input$file) &&
+                                         identical(tolower(tools::file_ext(input$file$name)), "pdf"))))
+              "text" else if (!is.null(input$text_col) && nzchar(input$text_col))
+                input$text_col else names(raw_data())[1]
             chosen_doc_col <- if (!is.null(input$doc_col) && nzchar(input$doc_col)) input$doc_col else NULL
             docs_tbl <- prep_docs(
               raw_data(),
@@ -9197,39 +9164,12 @@ server <- function(input, output, session) {
               )
             }
 
-            if (!nrow(selected) && identical(current_source_mode_app(), "demo")) {
-              log_pipeline_step(
-                "4c. Demo fallback",
-                status = "WARN",
-                details = "Strict extraction returned no selected phrases for the demo PDF; using built-in SOFTX demo fallback nodes/edges.",
-                start_time = analysis_start_time
-              )
-              out <- build_demo_fallback_analysis_app(
-                docs_tbl = docs_tbl,
-                processing_log_tbl = processing_log(),
-                top_n = as.integer(input$top_n %||% 20L)
-              )
-              out$processing_log <- processing_log()
-              processing_now(FALSE)
-              last_done(paste0(
-                "<b>Processing complete.</b> Demo fallback was used because strict extraction returned no usable phrases. ",
-                nrow(out$selected), " demo phrase(s), ",
-                nrow(out$edges), " edge(s), and ",
-                length(unique(out$selected$topic)), " cluster(s) are ready."
-              ))
-              showNotification("Run Demo completed using built-in SOFTX fallback nodes/edges.", type = "message", duration = 5)
-              updateTabsetPanel(session, "main_tabs", selected = "Network")
-              incProgress(0.10, detail = "Finished with demo fallback.")
-              return(out)
-            }
-
             if (!nrow(selected)) {
               mode_now <- current_source_mode_app()
               stop(
                 paste0(
                   "No usable semantic phrases found from source mode: ", mode_now,
-                  ". If this was a URL, try uploading the article PDF or selecting combined mode. ",
-                  "If this was Run Demo, confirm the console shows source=demo and [RUN DEMO SOURCE LOCK]."
+                  ". Review the selected extraction mode and the Processing log, then try another mode or a searchable PDF."
                 ),
                 call. = FALSE
               )
@@ -9419,7 +9359,25 @@ server <- function(input, output, session) {
         .v26_apply_node_editor_direct_app(a, unname(map)) else
         .v7_apply_node_editor_to_analysis_app(a, map)
     }
-    apply_lda_topic_labels_app(a, lda_topic_label_map())
+    a <- apply_lda_topic_labels_app(a, lda_topic_label_map())
+    pdf_source <- isTRUE(demo_active()) ||
+      (identical(current_source_mode_app(), "upload") && !is.null(input$file) &&
+         identical(tolower(tools::file_ext(input$file$name)), "pdf"))
+    count_docs <- if (pdf_source) tryCatch(raw_data(), error = function(e) NULL) else a$docs
+    if (is.data.frame(a$export_nodes) && "name" %in% names(a$export_nodes) &&
+        is.data.frame(count_docs) && "text" %in% names(count_docs) && nrow(count_docs)) {
+      counts <- count_phrase_occurrences_in_docs_app(
+        count_docs, as.character(a$export_nodes$name))
+      if (!pdf_source && "occ_n" %in% names(a$export_nodes)) {
+        existing <- suppressWarnings(as.numeric(a$export_nodes$occ_n))
+        counts[is.finite(existing)] <- as.integer(existing[is.finite(existing)])
+      }
+      a$export_nodes$occ_n <- unname(counts)
+      a$plot_occurrence_counts <- stats::setNames(counts,
+                                                 as.character(a$export_nodes$name))
+      a$plot_count_scope <- if (pdf_source) "whole PDF" else "processed source"
+    }
+    a
   })
 
   observeEvent(input$update_lda_topic_labels, {
@@ -10510,7 +10468,11 @@ build_network_objects <- function(analysis_obj, font_scale = 0.7) {
                          !nodes$is_leader, -nodes$value, nodes$name), , drop = FALSE]
     labels <- nodes$name
     display_values <- nodes$value
-    if (is.data.frame(export_nodes) && all(c("name", "occ_n") %in% names(export_nodes))) {
+    if (length(analysis_obj$plot_occurrence_counts)) {
+      occurrence_counts <- suppressWarnings(as.numeric(analysis_obj$plot_occurrence_counts[labels]))
+      matched <- is.finite(occurrence_counts)
+      display_values[matched] <- occurrence_counts[matched]
+    } else if (is.data.frame(export_nodes) && all(c("name", "occ_n") %in% names(export_nodes))) {
       occurrence_counts <- suppressWarnings(as.numeric(export_nodes$occ_n[match(labels, export_nodes$name)]))
       matched <- is.finite(occurrence_counts)
       display_values[matched] <- occurrence_counts[matched]
@@ -10651,6 +10613,261 @@ build_network_objects <- function(analysis_obj, font_scale = 0.7) {
     req(analysis_view())
     draw_flca_dendrogram_app(analysis_view())
   }, res = 120)
+
+  analysis_value_note_app <- function(a) {
+    if (length(a$plot_occurrence_counts))
+      paste0("Numbers in parentheses are observed phrase counts in the ",
+             a$plot_count_scope %||% "source", " text, not ranking scores.")
+    else if (is.data.frame(a$export_nodes) &&
+             "occ_n" %in% names(a$export_nodes))
+      "Numbers in parentheses are raw phrase occurrences (nodes$occ_n); nodes$value is the ranking score."
+    else
+      "Numbers in parentheses are nodes$value (analysis score or supplied node value); they are not necessarily occurrence counts."
+  }
+  output$dendrogram_value_note <- renderText({
+    req(analysis_view())
+    analysis_value_note_app(analysis_view())
+  })
+  output$tree_plot_value_note <- renderText({
+    req(analysis_view())
+    analysis_value_note_app(analysis_view())
+  })
+
+  draw_flca_tree_plot_app <- function(analysis_obj, font_scale = 1.4) {
+    nodes <- as.data.frame(analysis_obj$selected %||% data.frame(), stringsAsFactors = FALSE)
+    if (!nrow(nodes) || !all(c("term", "topic") %in% names(nodes))) {
+      plot.new(); text(.5, .5, "No tree nodes are available."); return(invisible(NULL))
+    }
+    nodes$name <- trimws(as.character(nodes$term))
+    nodes$cluster <- as.character(nodes$topic)
+    node_values <- if ("value" %in% names(nodes)) nodes$value else nodes$score
+    export_nodes <- analysis_obj$export_nodes
+    if (is.data.frame(export_nodes) && all(c("name", "value") %in% names(export_nodes))) {
+      matched <- match(nodes$name, as.character(export_nodes$name))
+      node_values[!is.na(matched)] <- export_nodes$value[matched[!is.na(matched)]]
+    }
+    if (isTRUE(analysis_obj$source_mode %in% c("pasted_ama_references_coword",
+                                              "uploaded_pubmed_references_coword")) &&
+        length(analysis_obj$reference_node_values)) {
+      original_values <- analysis_obj$reference_node_values[nodes$name]
+      matched <- !is.na(original_values)
+      node_values[matched] <- original_values[matched]
+    }
+    nodes$value <- node_values
+    nodes <- nodes[!is.na(nodes$name) & nzchar(nodes$name) & !duplicated(nodes$name), , drop = FALSE]
+    if (!nrow(nodes)) {
+      plot.new(); text(.5, .5, "No named tree nodes are available."); return(invisible(NULL))
+    }
+    nodes$value <- suppressWarnings(as.numeric(nodes$value))
+    nodes$value[!is.finite(nodes$value)] <- 0
+    nodes$cluster[is.na(nodes$cluster) | !nzchar(nodes$cluster)] <- "1"
+    clusters <- unique(nodes$cluster)
+    nodes$is_leader <- if ("is_leader" %in% names(nodes)) nodes$is_leader %in% TRUE else FALSE
+    leaders <- vapply(clusters, function(cl) {
+      members <- which(nodes$cluster == cl)
+      marked <- members[nodes$is_leader[members]]
+      if (length(marked)) nodes$name[marked[1L]] else
+        nodes$name[members[order(-nodes$value[members], nodes$name[members])[1L]]]
+    }, character(1))
+    names(leaders) <- clusters
+    edges <- as.data.frame(analysis_obj$edges %||% analysis_obj$export_edges %||%
+                             data.frame(), stringsAsFactors = FALSE)
+    if (nrow(edges) && all(c("term1", "term2", "WCD") %in% names(edges))) {
+      edges <- data.frame(from = trimws(as.character(edges$term1)),
+                          to = trimws(as.character(edges$term2)),
+                          weight = suppressWarnings(as.numeric(edges$WCD)))
+      edges <- edges[edges$from %in% nodes$name & edges$to %in% nodes$name &
+                       edges$from != edges$to & is.finite(edges$weight) &
+                       edges$weight > 0, , drop = FALSE]
+    } else edges <- data.frame(from = character(), to = character(), weight = numeric())
+    # The dendrogram uses topic membership. Cross-topic WCD links must not
+    # merge its separate cluster lineages into a single tree.
+    if (nrow(edges)) {
+      from_cluster <- nodes$cluster[match(edges$from, nodes$name)]
+      to_cluster <- nodes$cluster[match(edges$to, nodes$name)]
+      edges <- edges[from_cluster == to_cluster, , drop = FALSE]
+    }
+    # Match the dendrogram's strongest observed parent for each follower.
+    # The root remains the selected leader of its cluster.
+    edges <- edges[order(-edges$weight, edges$from, edges$to), , drop = FALSE]
+    edges <- edges[!duplicated(edges$to), , drop = FALSE]
+    parent <- setNames(rep(NA_character_, nrow(nodes)), nodes$name)
+    link_weight <- setNames(rep(NA_real_, nrow(nodes)), nodes$name)
+    if (nrow(edges)) for (i in seq_len(nrow(edges))) {
+      child <- edges$to[i]
+      if (child %in% leaders) next
+      candidate <- edges$from[i]
+      chain <- candidate
+      while (!is.na(parent[tail(chain, 1L)]) && !(child %in% chain)) {
+        chain <- c(chain, parent[tail(chain, 1L)])
+        if (anyDuplicated(chain)) break
+      }
+      if (!(child %in% chain) && !anyDuplicated(chain)) {
+        parent[child] <- candidate
+        link_weight[child] <- edges$weight[i]
+      }
+    }
+    if (!is.data.frame(analysis_obj$lda_topics))
+      for (name in nodes$name) if (is.na(parent[name]) && !(name %in% leaders))
+        parent[name] <- leaders[[nodes$cluster[match(name, nodes$name)]]]
+    child_names <- names(parent)[!is.na(parent)]
+    tree_edges <- data.frame(from = unname(parent[child_names]), to = child_names,
+                             weight = unname(link_weight[child_names]))
+    tree_edges$weight[!is.finite(tree_edges$weight)] <- 0
+    forest <- igraph::graph_from_data_frame(tree_edges, directed = FALSE,
+                                            vertices = nodes[, "name", drop = FALSE])
+    labels <- igraph::V(forest)$name
+    values <- nodes$value[match(labels, nodes$name)]
+    groups <- nodes$cluster[match(labels, nodes$name)]
+    n <- length(labels)
+    components <- split(seq_len(n), igraph::components(forest)$membership)
+    roots <- vapply(components, function(ii) {
+      marked <- match(leaders, labels[ii], nomatch = 0L)
+      if (any(marked > 0L)) ii[marked[which(marked > 0L)[1L]]] else
+        ii[which.max(values[ii])]
+    }, integer(1))
+    layout <- igraph::layout_as_tree(forest, root = roots, mode = "all")
+    x_span <- diff(range(layout[, 1]))
+    layout[, 1] <- if (x_span > 0) 10 + 80 * (layout[, 1] - min(layout[, 1])) / x_span else 50
+    raw_y <- layout[, 2]
+    y_center <- mean(range(raw_y))
+    full_ylim <- 6 * (range(raw_y) - y_center) + c(-5, 7)
+    value_position <- if (diff(range(values)) > 0)
+      (values - min(values)) / diff(range(values)) - .5 else rep(0, n)
+    layout[, 2] <- 5 * (raw_y - y_center) + .6 * value_position
+    weights <- suppressWarnings(as.numeric(igraph::E(forest)$weight))
+    edge_widths <- if (length(weights) && max(weights) > 0)
+      1 + 4 * weights / max(weights) else rep(1, length(weights))
+    sizes <- if (max(values) > 0)
+      2.4 + 1.8 * sqrt(pmax(0, values) / max(values)) else rep(2.4, n)
+    wrapped <- vapply(labels, function(label) {
+      lines <- strwrap(gsub("_", " ", label, fixed = TRUE), width = 16L)
+      paste(if (length(lines)) lines else label, collapse = "\n")
+    }, character(1))
+    label_values <- values
+    if (length(analysis_obj$plot_occurrence_counts)) {
+      observed <- suppressWarnings(as.numeric(analysis_obj$plot_occurrence_counts[labels]))
+      label_values[is.finite(observed)] <- observed[is.finite(observed)]
+    } else if (is.data.frame(export_nodes) && "occ_n" %in% names(export_nodes)) {
+      observed <- suppressWarnings(as.numeric(export_nodes$occ_n[
+        match(labels, as.character(export_nodes$name))]))
+      label_values[is.finite(observed)] <- observed[is.finite(observed)]
+    }
+    plot_labels <- paste0(wrapped, " (", format(label_values, trim = TRUE,
+                                                  scientific = FALSE), ")")
+    label_above <- logical(n)
+    for (level in unique(raw_y)) {
+      ii <- which(raw_y == level)
+      ii <- ii[order(layout[ii, 1])]
+      label_above[ii] <- seq_along(ii) %% 2L == 1L
+    }
+    oldpar <- par(no.readonly = TRUE)
+    on.exit(par(oldpar), add = TRUE)
+    par(mar = c(3.5, .5, 7.2, .5), xaxs = "i", yaxs = "i")
+    plot.new()
+    plot.window(xlim = c(0, 100), ylim = full_ylim, xaxs = "i", yaxs = "i")
+    label_cex <- (if (n > 30L) 1 else 1.2) * font_scale
+    label_width <- strwidth(plot_labels, cex = label_cex, font = 2)
+    label_height <- strheight(plot_labels, cex = label_cex, font = 2)
+    label_gap <- strheight("M", cex = label_cex, font = 2) * 1.25
+    label_y <- layout[, 2] + ifelse(label_above, 1, -1) *
+      (label_gap + label_height / 2)
+    placed <- integer(0)
+    for (i in order(-values, layout[, 1])) {
+      direction <- if (label_above[i]) 1 else -1
+      for (attempt in seq_len(n)) {
+        overlap <- placed[
+          abs(layout[i, 1] - layout[placed, 1]) <
+            (label_width[i] + label_width[placed]) / 2 + 1 &
+          abs(label_y[i] - label_y[placed]) <
+            (label_height[i] + label_height[placed]) / 2 + label_gap / 3
+        ]
+        if (!length(overlap)) break
+        label_y[i] <- label_y[i] + direction *
+          max((label_height[i] + label_height[overlap]) / 2 + label_gap / 3 -
+                abs(label_y[i] - label_y[overlap]))
+      }
+      placed <- c(placed, i)
+    }
+    # A solid red backbone identifies the cluster leaders without implying
+    # that any WCD link joins different clusters. Clear the root labels.
+    root_y <- layout[roots, 2]
+    stem_y <- max(label_y[roots] + label_height[roots] / 2) + label_gap
+    segments(min(layout[roots, 1]), stem_y, max(layout[roots, 1]), stem_y,
+             col = "#C00000", lwd = 3.5)
+    segments(layout[roots, 1], stem_y, layout[roots, 1], root_y,
+             col = "#C00000", lwd = 2.7)
+    if (igraph::ecount(forest)) {
+      endpoints <- igraph::ends(forest, igraph::E(forest), names = FALSE)
+      segments(layout[endpoints[, 1], 1], layout[endpoints[, 1], 2],
+               layout[endpoints[, 2], 1], layout[endpoints[, 2], 2],
+               col = "#94A3B8", lwd = edge_widths)
+      edge_x <- (layout[endpoints[, 1], 1] + layout[endpoints[, 2], 1]) / 2
+      edge_y <- (layout[endpoints[, 1], 2] + layout[endpoints[, 2], 2]) / 2
+      edge_labels <- format(round(weights, 2), trim = TRUE)
+      edge_cex <- .8 * font_scale
+      edge_w <- strwidth(edge_labels, cex = edge_cex, font = 2)
+      edge_h <- strheight(edge_labels, cex = edge_cex, font = 2)
+      observed <- weights > 0
+      if (any(observed)) {
+        rect(edge_x[observed] - edge_w[observed] / 2 - .35,
+             edge_y[observed] - edge_h[observed] / 2 - .08,
+             edge_x[observed] + edge_w[observed] / 2 + .35,
+             edge_y[observed] + edge_h[observed] / 2 + .08,
+             col = "white", border = NA)
+        text(edge_x[observed], edge_y[observed], labels = edge_labels[observed],
+             cex = edge_cex, font = 2, col = "#274C91")
+      }
+    }
+    cluster_rgb <- grDevices::col2rgb(grDevices::hcl.colors(length(clusters), "Set 2"))
+    cluster_colors <- setNames(grDevices::rgb((cluster_rgb[1, ] + 255) / 2,
+                                              (cluster_rgb[2, ] + 255) / 2,
+                                              (cluster_rgb[3, ] + 255) / 2,
+                                              maxColorValue = 255), clusters)
+    rect(layout[, 1] - label_width / 2 - .35, label_y - label_height / 2 - .08,
+         layout[, 1] + label_width / 2 + .35, label_y + label_height / 2 + .08,
+         col = grDevices::adjustcolor("white", alpha.f = .94), border = NA)
+    top <- which.max(values)
+    points(layout[, 1], layout[, 2], pch = 21, bg = cluster_colors[groups],
+           col = ifelse(seq_len(n) == top, "#DC2626", "#64748B"),
+           lwd = ifelse(seq_len(n) == top, 2.5, 1), cex = sizes)
+    text(layout[, 1], label_y, labels = plot_labels,
+         cex = label_cex, font = 2, col = "#0F172A")
+    title(main = sprintf("%s strongest-link tree of %d nodes",
+                         if (is.data.frame(analysis_obj$lda_topics)) "LDA" else "FLCA", n),
+          line = 4.8, cex.main = 1.35 * font_scale, font.main = 2)
+    mtext(if (length(analysis_obj$plot_occurrence_counts) ||
+              (is.data.frame(export_nodes) && "occ_n" %in% names(export_nodes)))
+            "Labels: observed phrase count | bubble color: cluster | red stem: cluster leaders | grey links: within-cluster WCD"
+          else "Labels: nodes$value | bubble color: cluster | red stem: cluster leaders | grey links: within-cluster WCD",
+          side = 1, line = 1.1, cex = .75 * font_scale, font = 2, col = "#334155")
+    invisible(NULL)
+  }
+
+  output$flca_tree_plot <- renderPlot({
+    req(analysis_view())
+    draw_flca_tree_plot_app(analysis_view(), input$tree_plot_font_scale %||% 1.4)
+  }, res = 120)
+
+  output$download_tree_plot_pdf <- downloadHandler(
+    filename = function() "analysis_tree_plot.pdf",
+    content = function(file) {
+      req(analysis_view())
+      grDevices::cairo_pdf(file, width = 18, height = 12, onefile = FALSE)
+      on.exit(grDevices::dev.off(), add = TRUE)
+      draw_flca_tree_plot_app(analysis_view(), input$tree_plot_font_scale %||% 1.4)
+    }
+  )
+  output$download_tree_plot_png <- downloadHandler(
+    filename = function() "analysis_tree_plot_300dpi.png",
+    content = function(file) {
+      req(analysis_view())
+      grDevices::png(file, width = 5400, height = 3600, res = 300,
+                     type = "cairo", bg = "white")
+      on.exit(grDevices::dev.off(), add = TRUE)
+      draw_flca_tree_plot_app(analysis_view(), input$tree_plot_font_scale %||% 1.4)
+    }
+  )
 
   # ---- Network output: required by visNetworkOutput("net") --------------------
   output$net <- visNetwork::renderVisNetwork({
