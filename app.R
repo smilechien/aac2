@@ -6316,11 +6316,12 @@ flca_sil_ma_screen_top20 <- function(all_ranked, top_n = 20L, min_edge_docs = 1L
       select(term1, term2, WCD, edge_type)
   }
 
-  # Re-mark leaders from actual final FLCA relation set; fallback = highest score per cluster.
+  # The final FLCA leader is the highest-value node in each final cluster.
+  # Edge-parent status only breaks ties in value.
   leader_candidates <- unique(edges_flca$term1)
   leader_map <- selected |>
     group_by(topic) |>
-    arrange(desc(term %in% leader_candidates), desc(score), term, .by_group = TRUE) |>
+    arrange(desc(score), desc(term %in% leader_candidates), term, .by_group = TRUE) |>
     summarise(topic_leader = first(term), .groups = "drop")
 
   selected <- selected |>
@@ -10459,7 +10460,8 @@ build_network_objects <- function(analysis_obj, font_scale = 0.7) {
     leaders <- vapply(clusters, function(cl) {
       members <- which(nodes$cluster == cl)
       marked <- members[nodes$is_leader[members]]
-      if (length(marked)) nodes$name[marked[1L]] else
+      if (is.data.frame(analysis_obj$lda_topics) && length(marked))
+        nodes$name[marked[1L]] else
         nodes$name[members[order(-nodes$value[members], nodes$name[members])[1L]]]
     }, character(1))
     names(leaders) <- clusters
@@ -10497,6 +10499,7 @@ build_network_objects <- function(analysis_obj, font_scale = 0.7) {
     weight <- setNames(rep(NA_real_, length(labels)), labels)
     if (nrow(edges)) for (i in seq_len(nrow(edges))) {
       child <- edges$child[i]
+      if (child %in% leaders) next
       candidate <- edges$parent[i]
       chain <- candidate
       while (!is.na(parent[tail(chain, 1L)]) && !(child %in% chain)) {
@@ -10666,7 +10669,8 @@ build_network_objects <- function(analysis_obj, font_scale = 0.7) {
     leaders <- vapply(clusters, function(cl) {
       members <- which(nodes$cluster == cl)
       marked <- members[nodes$is_leader[members]]
-      if (length(marked)) nodes$name[marked[1L]] else
+      if (is.data.frame(analysis_obj$lda_topics) && length(marked))
+        nodes$name[marked[1L]] else
         nodes$name[members[order(-nodes$value[members], nodes$name[members])[1L]]]
     }, character(1))
     names(leaders) <- clusters
